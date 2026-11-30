@@ -1,4 +1,4 @@
-"""Načítání SVG ikon pluginu (složka icons/)."""
+"""Loading of the plugin SVG icons (icons/ folder)."""
 import os
 
 from qgis.PyQt.QtGui import QIcon
@@ -16,7 +16,7 @@ _CACHE = {}
 
 
 def icon(name):
-    """QIcon podle názvu souboru (bez .svg); prázdná ikona, když soubor chybí."""
+    """QIcon by file name (without .svg); an empty icon when the file is missing."""
     if name not in _CACHE:
         path = os.path.join(_DIR, name + ".svg")
         _CACHE[name] = QIcon(path) if os.path.isfile(path) else QIcon()

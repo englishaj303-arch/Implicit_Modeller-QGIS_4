@@ -1,15 +1,14 @@
-"""Vertikální geologické řezy: svislá "opona" pod digitalizovanou trasou,
-shora oříznutá topografií."""
+"""Vertical geological sections: a vertical "curtain" below the digitised trace,
+clipped from above by the topography."""
 import bisect
 import math
 
 
 class SectionData:
-    def __init__(self, name, color, depth, trace, samples, zbottom):
+    def __init__(self, name, color, trace, samples, zbottom):
         self.name = name
         self.color = color
-        self.depth = depth
-        self.trace = trace            # [(x,y,z)] body zadané uživatelem
+        self.trace = trace            # [(x,y,z)] points entered by the user
         self.samples = samples        # [(u, x, y, ztop)]
         self.zbottom = zbottom
         self._cum = [0.0]
@@ -32,7 +31,7 @@ class SectionData:
         return verts, tris
 
     def project(self, x, y):
-        """Nejbližší bod na trase: (u, vzdálenost)."""
+        """Nearest point on the trace: (u, distance)."""
         best = (0.0, float("inf"))
         for i in range(len(self.trace) - 1):
             ax, ay, _ = self.trace[i]
@@ -47,7 +46,7 @@ class SectionData:
         return best
 
     def drill_profile(self, segments, buffer):
-        """Úseky vrtů do `buffer` m od řezu promítnuté do (u, z)."""
+        """Hole segments within `buffer` m of the section, projected into (u, z)."""
         out = []
         for p0, p1, val in segments:
             u0, d0 = self.project(p0[0], p0[1])
@@ -64,18 +63,18 @@ class SectionData:
 
 
 def build_section(name, trace, depth, color, topo=None, max_samples=300):
-    """trace: [(x,y,z)] (alespoň 2 různé body). Hloubka řezu = svislá vzdálenost
-    od nejnižšího bodu topografie podél trasy dolů (viz README)."""
+    """trace: [(x,y,z)] (at least 2 different points). Section depth = vertical distance
+    below the lowest topography point along the trace (see the README)."""
     for p in trace:
         if len(p) != 3 or not all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c)
                                   for c in p):
-            raise ValueError("Trasa řezu musí obsahovat body (x, y, z) s konečnými čísly, nalezeno: %r" % (p,))
+            raise ValueError("The section trace must contain (x, y, z) points with finite numbers, found: %r" % (p,))
     clean = [trace[0]]
     for p in trace[1:]:
         if math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 1e-9:
             clean.append(p)
     if len(clean) < 2:
-        raise ValueError("Řez potřebuje alespoň dva různé body.")
+        raise ValueError("A section needs at least two different points.")
     cum = [0.0]
     for a, b in zip(clean, clean[1:]):
         cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
@@ -96,4 +95,4 @@ def build_section(name, trace, depth, color, topo=None, max_samples=300):
         samples.append((u, x, y, z))
     depth = max(0.0, float(depth))
     zbottom = min(s[3] for s in samples) - depth
-    return SectionData(name, color, depth, clean, samples, zbottom)
+    return SectionData(name, color, clean, samples, zbottom)

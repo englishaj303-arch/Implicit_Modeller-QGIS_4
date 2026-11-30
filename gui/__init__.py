@@ -1,1 +1,1 @@
-"""Grafické rozhraní pluginu (Qt)."""
+"""Graphical user interface of the plugin (Qt)."""

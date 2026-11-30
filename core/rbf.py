@@ -1,9 +1,9 @@
-"""Radiální bázové funkce (lineární jádro φ(r)=r + lineární polynom).
+"""Radial basis functions (linear kernel phi(r)=r + linear polynomial).
 
-Dvě implementace stejné matematiky:
-  * NumPy (je-li k dispozici a povoleno): np.linalg.solve + vektorizované vyhodnocení,
-  * čistý Python: Gaussova eliminace s pivotováním (záloha, bez závislostí).
-Jedna faktorizace slouží pro více pravých stran (více implicitních polí).
+Two implementations of the same mathematics:
+  * NumPy (if available and enabled): np.linalg.solve + vectorised evaluation,
+  * pure Python: Gaussian elimination with pivoting (fallback, no dependencies).
+One factorisation serves several right-hand sides (several implicit fields).
 """
 from math import dist
 from operator import mul
@@ -14,9 +14,9 @@ from .util import Cancelled
 
 class RBFSystem:
     def __init__(self, points, rhs_columns, smoothing=1e-3, progress=None, cancelled=None):
-        """points: [(x,y,z)] (doporučeno normalizované), rhs_columns: K seznamů hodnot."""
+        """points: [(x,y,z)] (normalised recommended), rhs_columns: K lists of values."""
         if len(points) < 4:
-            raise ValueError("Pro implicitní model je potřeba alespoň 4 řídicích bodů.")
+            raise ValueError("At least 4 control points are needed for an implicit model.")
         self.points = points
         self.n = len(points)
         self.k = len(rhs_columns)
@@ -30,7 +30,7 @@ class RBFSystem:
                 return
             except Cancelled:
                 raise
-            except Exception as exc:  # noqa: BLE001 – záloha: čistý Python
+            except Exception as exc:  # noqa: BLE001 - fallback: pure Python
                 accel.note_fallback("RBF", exc)
                 self._np = None
         self._solve_python(rhs_columns, smoothing, progress, cancelled)
@@ -40,7 +40,7 @@ class RBFSystem:
         n, k = self.n, self.k
         P = np.asarray(self.points, dtype=float)
         A = np.zeros((n + 4, n + 4))
-        for i in range(n):                                  # po řádcích: nízká paměť
+        for i in range(n):                                  # row by row: low memory
             A[i, :n] = np.sqrt(((P - P[i]) ** 2).sum(axis=1))
         A[np.arange(n), np.arange(n)] += smoothing
         A[:n, n] = 1.0
@@ -50,7 +50,7 @@ class RBFSystem:
         B[:n, :] = np.asarray(rhs_columns, dtype=float).T
         sol = np.linalg.solve(A, B)
         if not np.all(np.isfinite(sol)):
-            raise ValueError("nekonečné řešení")
+            raise ValueError("non-finite solution")
         self._np = np
         self._P = P
         self._W = sol[:n, :]
@@ -58,7 +58,7 @@ class RBFSystem:
         self.w = [self._W[:, c].tolist() for c in range(k)]
         self.poly = [self._poly[:, c].tolist() for c in range(k)]
 
-    # ------------------------------------------------------------ čistý Python
+    # ------------------------------------------------------------ pure Python
     def _solve_python(self, rhs_columns, smoothing, progress, cancelled):
         points, n, k = self.points, self.n, self.k
         m = n + 4
@@ -79,13 +79,13 @@ class RBFSystem:
             if cancelled and cancelled():
                 raise Cancelled()
             piv, best = c, abs(A[c][c])
-            for r in range(c + 1, m):             # částečné pivotování (bez lambdy v cyklu)
+            for r in range(c + 1, m):             # partial pivoting (no lambda in the loop)
                 v = abs(A[r][c])
                 if v > best:
                     piv, best = r, v
             if abs(A[piv][c]) < 1e-14:
-                raise ValueError("Singulární soustava RBF – body jsou degenerované "
-                                 "(např. leží v jedné rovině/přímce).")
+                raise ValueError("Singular RBF system - the points are degenerate "
+                                 "(e.g. they lie in one plane / line).")
             if piv != c:
                 A[c], A[piv] = A[piv], A[c]
             rc = A[c]
@@ -107,13 +107,13 @@ class RBFSystem:
         self.w = [s[:n] for s in sol]
         self.poly = [s[n:] for s in sol]
 
-    # ------------------------------------------------------------ vyhodnocení
+    # ------------------------------------------------------------ evaluation
     def evaluate(self, x, y, z):
-        """Hodnoty všech K polí v jednom bodě."""
+        """Values of all K fields at one point."""
         return [col[0] for col in self.evaluate_many([(x, y, z)])]
 
     def evaluate_many(self, nodes):
-        """nodes: [(x,y,z)] -> K seznamů hodnot (po jednom na pole)."""
+        """nodes: [(x,y,z)] -> K lists of values (one per field)."""
         if not nodes:
             return [[] for _ in range(self.k)]
         np = self._np

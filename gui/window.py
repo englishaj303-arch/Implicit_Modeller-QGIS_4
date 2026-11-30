@@ -1,6 +1,5 @@
-"""Samostatné okno pluginu Implicit Modeller (podobně jako nativní 3D mapové okno QGIS)."""
+"""Stand-alone window of the Implicit Modeller plugin (similar to the native QGIS 3D map window)."""
 import contextlib
-import functools
 import html
 import json
 import math
@@ -9,10 +8,11 @@ import time
 import traceback
 from functools import partial
 
-from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsPointCloudLayer, QgsProject, QgsRasterLayer
+from qgis.core import QgsApplication, QgsMessageLog, QgsPointCloudLayer, QgsProject, QgsRasterLayer
+from qgis.gui import QgsColorDialog
 from qgis.PyQt.QtCore import QSize, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QIcon, QPixmap
-from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox,
                                  QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                  QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
                                  QScrollArea, QSpinBox,
@@ -26,58 +26,27 @@ from ..core.drillholes import DrillholeData
 from ..core.export import write_obj
 from ..core.section import build_section
 from ..core.topography import Topography
-from ..core.util import PALETTE, Cancelled, category_colors, percentile, ramp_color, to_float
+from ..core.util import PALETTE, category_colors, percentile, ramp_color, to_float
 from .accordion import Accordion
+from .block_panel import BlockModelMixin
+from .common import LOG_TAG, UserError, guard, lvl, make_spin
 from .icons import icon
 from .tasks import FuncTask
 from .viewer3d import FOV, SceneObject, Viewer3D
 from .widgets import GEOM_X, GEOM_Y, GEOM_Z, ColorButton, FieldCombo, LayerCombo
 from .widgets2d import ChartCanvas, SectionView
 
-LOG_TAG = "Implicit Modeller"
 LIGHT_BG = QColor(225, 240, 248)
 DARK_BG = QColor(32, 34, 40)
 
 
-def _lvl(name):
-    return getattr(Qgis.MessageLevel, name)
-
-
 def _label_ge(threshold, value):
-    """Štítek indikátoru: +1 pro hodnotu ≥ prahu, jinak −1."""
+    """Indicator label: +1 for a value >= the threshold, otherwise -1."""
     return 1.0 if value >= threshold else -1.0
 
 
-class UserError(Exception):
-    """Chyba vstupu, kterou má uživatel opravit (zobrazí se v message baru)."""
-
-
-def guard(fn):
-    @functools.wraps(fn)
-    def wrapper(self, *a, **k):
-        try:
-            return fn(self, *a, **k)
-        except UserError as e:
-            self.msg(str(e), "Warning")
-        except Cancelled:
-            self.msg("Operace zrušena.", "Info")
-        except Exception as e:  # noqa: BLE001
-            QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG, _lvl("Critical"))
-            self.msg("Neočekávaná chyba: %s (podrobnosti v Log Messages › Implicit Modeller)" % e, "Critical")
-    return wrapper
-
-
-def _spin(lo, hi, val, dec=3, step=1.0):
-    s = QDoubleSpinBox()
-    s.setRange(lo, hi)
-    s.setDecimals(dec)
-    s.setSingleStep(step)
-    s.setValue(val)
-    return s
-
-
-class ImplicitModellerWindow(QMainWindow):
-    """Samostatné nemodální okno nad hlavním oknem QGIS."""
+class ImplicitModellerWindow(BlockModelMixin, QMainWindow):
+    """Stand-alone non-modal window above the main QGIS window."""
 
     visibilityChanged = pyqtSignal(bool)
 
@@ -93,6 +62,7 @@ class ImplicitModellerWindow(QMainWindow):
         self.lith_colors = {}
         self._task = None
         self._alive = True
+        self._init_block_state()
         self._persist = {}
         self._build_ui()
         self.on_theme("Light")
@@ -111,7 +81,7 @@ class ImplicitModellerWindow(QMainWindow):
         split.setSizes([290, 820])
         outer.addWidget(split, 1)
         row = QHBoxLayout()
-        self.status = QLabel("Připraveno.")
+        self.status = QLabel("Ready.")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -134,7 +104,7 @@ class ImplicitModellerWindow(QMainWindow):
         self.visibilityChanged.emit(True)
 
     def closeEvent(self, event):
-        super().closeEvent(event)            # okno se jen skryje, výpočty a data zůstávají
+        super().closeEvent(event)            # the window is only hidden; computations and data are kept
         self.visibilityChanged.emit(False)
 
     def _reg(self, key, widget):
@@ -166,7 +136,6 @@ class ImplicitModellerWindow(QMainWindow):
         tb.addItem(self._page_models(), "Geological Models")
         tb.addItem(self._page_blocks(), "Block Models")
         tb.addItem(self._page_charts(), "Charts")
-        self.toolbox = tb
         holder = QWidget()
         hl = QVBoxLayout(holder)
         hl.setContentsMargins(0, 0, 0, 0)
@@ -193,7 +162,7 @@ class ImplicitModellerWindow(QMainWindow):
         self.topo_cells = self._reg("topo.cells", QSpinBox())
         self.topo_cells.setRange(10, 300)
         self.topo_cells.setValue(80)
-        self.topo_cells.setToolTip("Počet buněk mřížky topografie na delší straně")
+        self.topo_cells.setToolTip("Number of topography grid cells along the longer side")
         self.topo_maxpts = self._reg("topo.maxpts", QSpinBox())
         self.topo_maxpts.setRange(1000, 2000000)
         self.topo_maxpts.setSingleStep(10000)
@@ -209,14 +178,14 @@ class ImplicitModellerWindow(QMainWindow):
         f.addRow("Topo Color", self.topo_color)
         f.addRow(self._btn("Generate Topography", self.on_generate_topo))
         self.btn_section = self._btn("Create Section", self.on_create_section,
-                                     "Digitalizace trasy řezu přímo v 3D pohledu")
+                                     "Digitise the section trace directly in the 3D view")
         f.addRow(self.btn_section)
         self.topo_layer.currentIndexChanged.connect(lambda _=0: self._update_topo_widgets())
         self._update_topo_widgets()
         return w
 
     def _update_topo_widgets(self):
-        """Zapíná jen ty ovládací prvky, které se pro zvolený druh vrstvy použijí."""
+        """Enables only the controls that are used for the selected layer kind."""
         lyr = self.topo_layer.layer()
         is_raster = isinstance(lyr, QgsRasterLayer)
         is_pc = isinstance(lyr, QgsPointCloudLayer)
@@ -226,13 +195,13 @@ class ImplicitModellerWindow(QMainWindow):
         self.topo_maxpts.setEnabled(is_pc)
         self.topo_cells.setEnabled(lyr is not None)
         if lyr is None:
-            text = "Načtěte DEM (raster), point cloud (LAS/LAZ) nebo tabulku bodů X, Y, Z."
+            text = "Load a DEM (raster), a point cloud (LAS/LAZ) or a table of X, Y, Z points."
         elif is_raster:
-            text = "DEM: výška z pásma 1, převzorkováno na mřížku Grid cells."
+            text = "DEM: elevation from band 1, resampled to a grid of Grid cells."
         elif is_pc:
-            text = "Point cloud: načte se nejvýš Max points bodů (potřebuje hotový index vrstvy)."
+            text = "Point cloud: at most Max points points are loaded (the layer index must be finished)."
         else:
-            text = "Tabulka bodů: vyberte pole X, Y, Z (nebo souřadnice z geometrie)."
+            text = "Point table: choose the X, Y, Z fields (or coordinates from the geometry)."
         self.topo_hint.setText(text)
 
     def _page_drillholes(self):
@@ -240,7 +209,7 @@ class ImplicitModellerWindow(QMainWindow):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(2, 2, 2, 2)
         inner = Accordion(exclusive=True, sub=True)
-        # tabulky
+        # tables
         w = QWidget()
         f = QFormLayout(w)
         self.collar_layer = self._reg("collar.layer", LayerCombo(prefer="collar"))
@@ -251,11 +220,11 @@ class ImplicitModellerWindow(QMainWindow):
         f.addRow("Survey", self.survey_layer)
         f.addRow("Geology", self.geo_layer)
         f.addRow("Assay", self.assay_layer)
-        self.chk_dip = self._reg("dip.negdown", QCheckBox("Dip: záporný = dolů (−90° svisle dolů)"))
+        self.chk_dip = self._reg("dip.negdown", QCheckBox("Dip: negative = down (-90° vertically down)"))
         self.chk_dip.setChecked(True)
         f.addRow(self.chk_dip)
-        hint = QLabel("Tabulky Collar / Survey / Geology / Assay načtěte do QGIS jako vrstvy bez geometrie "
-                      "(Add Delimited Text Layer → No geometry, Detect field types). Ukázková data: sample_data/.")
+        hint = QLabel("Load the Collar / Survey / Geology / Assay tables into QGIS as layers without geometry "
+                      "(Add Delimited Text Layer > No geometry, Detect field types). Sample data: sample_data/.")
         hint.setWordWrap(True)
         f.addRow(hint)
         inner.addItem(w, "Drillhole Tables")
@@ -304,7 +273,7 @@ class ImplicitModellerWindow(QMainWindow):
         f.addRow(self._btn("View Table", lambda: self.on_view_table(self.assay_layer)))
         inner.addItem(w, "Assay Fields")
         lay.addWidget(inner, 1)
-        # režim a akce
+        # mode and actions
         box = QWidget()
         g = QFormLayout(box)
         row = QHBoxLayout()
@@ -329,15 +298,15 @@ class ImplicitModellerWindow(QMainWindow):
         w = QWidget()
         f = QFormLayout(w)
         self.gs_grade = self._reg("gs.grade", FieldCombo(self.assay_layer, "assay", numeric_only=True))
-        self.gs_min = self._reg("gs.min", _spin(-1e9, 1e12, 0.5))
-        self.gs_max = self._reg("gs.max", _spin(-1e9, 1e12, 2.0))
-        self.gs_int = self._reg("gs.interval", _spin(1e-6, 1e12, 0.5))
+        self.gs_min = self._reg("gs.min", make_spin(-1e9, 1e12, 0.5))
+        self.gs_max = self._reg("gs.max", make_spin(-1e9, 1e12, 2.0))
+        self.gs_int = self._reg("gs.interval", make_spin(1e-6, 1e12, 0.5))
         f.addRow("Grade", self.gs_grade)
         f.addRow("Min", self.gs_min)
         f.addRow("Max", self.gs_max)
         f.addRow("Interval", self.gs_int)
         f.addRow(self._btn("Generate Grade Shell", self.on_grade_shells,
-                           "Experimentální: indikátorová RBF izoplocha pro každý práh"))
+                           "Experimental: indicator RBF isosurface for every threshold"))
         inner.addItem(w, "Grade Shells")
         # lithologies
         w = QWidget()
@@ -348,7 +317,7 @@ class ImplicitModellerWindow(QMainWindow):
         f.addRow("Lithology", self.lw_lith)
         f.addRow("Type", self.lw_type)
         f.addRow(self._btn("Model Lithology", self.on_model_lithology,
-                           "Samostatné těleso jedné litologie (nejdřív Get Data)"))
+                           "Stand-alone body of one lithology (run Get Data first)"))
         inner.addItem(w, "Lithologies")
         # external
         w = QWidget()
@@ -370,7 +339,7 @@ class ImplicitModellerWindow(QMainWindow):
     def _page_models(self):
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.addWidget(QLabel("Chronology – přetažením seřaďte:\nnahoře nejmladší → dole nejstarší"))
+        lay.addWidget(QLabel("Chronology - drag to reorder:\nyoungest at the top > oldest at the bottom"))
         self.chrono = QListWidget()
         self.chrono.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.chrono.setMinimumHeight(140)
@@ -390,24 +359,12 @@ class ImplicitModellerWindow(QMainWindow):
         self.np_check = self._reg("model.numpy", QCheckBox("Use NumPy (faster, more points)"))
         self.np_check.setChecked(accel.numpy_available())
         self.np_check.setEnabled(accel.numpy_available())
-        self.np_check.setToolTip("NumPy je součástí QGIS. Při chybě se výpočet automaticky zopakuje v čistém Pythonu."
-                                 if accel.numpy_available() else "NumPy není k dispozici – používá se čistý Python.")
+        self.np_check.setToolTip("NumPy ships with QGIS. On any error the computation is repeated automatically in pure Python."
+                                 if accel.numpy_available() else "NumPy is not available - pure Python is used.")
         self.np_check.toggled.connect(accel.set_enabled)
         accel.set_enabled(self.np_check.isChecked())
         f.addRow(self.np_check)
         lay.addWidget(box)
-        return w
-
-    def _page_blocks(self):
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lab = QLabel("Block Models zatím nejsou implementovány.\n\n"
-                     "Autor původního prototypu tuto funkci neukázal ani nespecifikoval; "
-                     "záložka je zde jen jako rozšiřitelná kostra.")
-        lab.setWordWrap(True)
-        lay.addWidget(lab)
-        lay.addStretch(1)
-        w.setEnabled(False)
         return w
 
     def _page_charts(self):
@@ -417,12 +374,17 @@ class ImplicitModellerWindow(QMainWindow):
         f = QFormLayout(w)
         self.bs_layer = self._reg("bs.layer", LayerCombo(prefer="assay"))
         self.bs_field = self._reg("bs.field", FieldCombo(self.bs_layer, "assay", numeric_only=True))
-        self.bs_cut = self._reg("bs.cut", _spin(0, 1e12, 10000.0))
+        self.bs_cut = self._reg("bs.cut", make_spin(0, 1e12, 10000.0))
         self.bs_mode = self._reg("bs.mode", QComboBox())
         self.bs_mode.addItems(["cap", "exclude"])
-        self.bs_mode.setToolTip("cap = hodnoty nad Top Cut se nahradí limitem; exclude = vyřadí se")
+        self.bs_mode.setToolTip("cap = values above Top Cut are replaced by the limit; exclude = they are dropped")
+        self.bs_source = self._reg("bs.source", QComboBox())
+        self.bs_source.addItems(["QGIS table", "Block model"])
+        self.bs_battr = QComboBox()
+        f.addRow("Source", self.bs_source)
         f.addRow("Table", self.bs_layer)
         f.addRow("Field", self.bs_field)
+        f.addRow("Block attribute", self.bs_battr)
         f.addRow("Top Cut", self.bs_cut)
         f.addRow("Top Cut mode", self.bs_mode)
         f.addRow(self._btn("Show Stats", self.on_show_stats))
@@ -435,11 +397,16 @@ class ImplicitModellerWindow(QMainWindow):
         self.h_bins = self._reg("hist.bins", QSpinBox())
         self.h_bins.setRange(1, 500)
         self.h_bins.setValue(20)
-        self.h_cut = self._reg("hist.cut", _spin(0, 1e12, 10000.0))
-        self.h_min = self._reg("hist.min", _spin(-1e9, 1e12, -1e9))
+        self.h_cut = self._reg("hist.cut", make_spin(0, 1e12, 10000.0))
+        self.h_min = self._reg("hist.min", make_spin(-1e9, 1e12, -1e9))
         self.h_min.setSpecialValueText("none")
+        self.h_source = self._reg("hist.source", QComboBox())
+        self.h_source.addItems(["QGIS table", "Block model"])
+        self.h_battr = QComboBox()
+        f.addRow("Source", self.h_source)
         f.addRow("Table", self.h_layer)
         f.addRow("Field", self.h_field)
+        f.addRow("Block attribute", self.h_battr)
         f.addRow("N of Bins", self.h_bins)
         f.addRow("Top Cut", self.h_cut)
         f.addRow("Min", self.h_min)
@@ -464,18 +431,18 @@ class ImplicitModellerWindow(QMainWindow):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
-        top.addWidget(self._icon_btn("save", self.on_save_config, "Uložit nastavení do JSON"))
-        top.addWidget(self._icon_btn("open", self.on_load_config, "Načíst nastavení z JSON"))
+        top.addWidget(self._icon_btn("save", self.on_save_config, "Save settings to JSON"))
+        top.addWidget(self._icon_btn("open", self.on_load_config, "Load settings from JSON"))
         top.addSpacing(12)
-        top.addWidget(self._icon_btn("brush", self.on_clear_3d, "Clear 3D – odstraní všechny objekty z 3D pohledu"))
-        for name, view, tip in (("view_top", "top", "Pohled shora"), ("view_bottom", "bottom", "Pohled zdola"),
-                                ("view_left", "left", "Pohled zleva"), ("view_right", "right", "Pohled zprava"),
-                                ("view_iso", "iso", "Izometrický pohled")):
+        top.addWidget(self._icon_btn("brush", self.on_clear_3d, "Clear 3D - removes all objects from the 3D view"))
+        for name, view, tip in (("view_top", "top", "Top view"), ("view_bottom", "bottom", "Bottom view"),
+                                ("view_left", "left", "Left view"), ("view_right", "right", "Right view"),
+                                ("view_iso", "iso", "Isometric view")):
             top.addWidget(self._icon_btn(name, lambda v=view: self.viewer.set_view(v), tip))
-        top.addWidget(self._btn("Front", lambda: self.viewer.set_view("front"), "Pohled zepředu"))
-        top.addWidget(self._btn("Fit", lambda: self.viewer.fit(), "Přizpůsobit pohled scéně"))
+        top.addWidget(self._btn("Front", lambda: self.viewer.set_view("front"), "Front view"))
+        top.addWidget(self._btn("Fit", lambda: self.viewer.fit(), "Fit the view to the scene"))
         top.addStretch(1)
-        top.addWidget(QLabel("Theme"))
+        top.addWidget(QLabel("Model background theme"))
         self.theme_combo = self._reg("ui.theme", QComboBox())
         self.theme_combo.addItems(["Light", "Dark"])
         self.theme_combo.currentTextChanged.connect(self.on_theme)
@@ -505,11 +472,11 @@ class ImplicitModellerWindow(QMainWindow):
         l2.setContentsMargins(0, 0, 0, 0)
         r = QHBoxLayout()
         r.addWidget(QLabel("Drillhole buffer (m)"))
-        self.buffer_spin = self._reg("section.buffer", _spin(0.1, 1e6, 30.0, 1, 5.0))
+        self.buffer_spin = self._reg("section.buffer", make_spin(0.1, 1e6, 30.0, 1, 5.0))
         self.buffer_spin.valueChanged.connect(lambda _=0: self._refresh_2d())
         r.addWidget(self.buffer_spin)
         r.addWidget(QLabel("Vert. exag."))
-        self.vexag_spin = _spin(0.1, 50.0, 1.0, 1, 0.5)
+        self.vexag_spin = make_spin(0.1, 50.0, 1.0, 1, 0.5)
         self.vexag_spin.valueChanged.connect(self._set_vexag)
         r.addWidget(self.vexag_spin)
         r.addStretch(1)
@@ -525,40 +492,40 @@ class ImplicitModellerWindow(QMainWindow):
         bottom = QHBoxLayout()
         self.list3d = QListWidget()
         self.list3d.setMaximumHeight(90)
-        self.list3d.setToolTip("3D vrstvy – zaškrtnutím zobrazit/skrýt, pravé tlačítko: menu")
+        self.list3d.setToolTip("3D layers - tick to show/hide, right-click for the menu")
         self.list3d.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list3d.customContextMenuRequested.connect(self._menu3d)
         self.list3d.itemChanged.connect(self._item3d_changed)
         self.list2d = QListWidget()
         self.list2d.setMaximumHeight(90)
-        self.list2d.setToolTip("2D vrstvy (řezy) – klik zobrazí, pravé tlačítko: export / odstranit")
+        self.list2d.setToolTip("2D layers (sections) - click to show, right-click: export / remove")
         self.list2d.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list2d.customContextMenuRequested.connect(self._menu2d)
         self.list2d.currentRowChanged.connect(lambda _=0: self._refresh_2d())
         bottom.addWidget(self.list3d, 1)
         bottom.addWidget(self.list2d, 1)
         form = QFormLayout()
-        self.sec_depth = self._reg("section.depth", _spin(0.0, 1e6, 250.0, 2, 10.0))
+        self.sec_depth = self._reg("section.depth", make_spin(0.0, 1e6, 250.0, 2, 10.0))
         self.sec_color = self._reg("section.color", ColorButton((220, 0, 0)))
         form.addRow("Section Depth", self.sec_depth)
         form.addRow("Section Color", self.sec_color)
-        self.sec_depth.setToolTip("Svislý rozsah řezu: dno = nejnižší bod topografie podél trasy − Section Depth")
+        self.sec_depth.setToolTip("Vertical extent of the section: bottom = lowest topography point along the trace - Section Depth")
         bottom.addLayout(form, 1)
         lay.addLayout(bottom)
         return w
 
-    # ================================================================ pomocné
+    # ================================================================ helpers
     def msg(self, text, level="Info"):
         self.status.setText(text)
         try:
-            self.iface.messageBar().pushMessage(LOG_TAG, html.escape(text), level=_lvl(level), duration=8)
-        except Exception as exc:  # noqa: BLE001 – message bar nesmí shodit plugin
-            QgsMessageLog.logMessage("messageBar selhal: %s" % exc, LOG_TAG, _lvl("Warning"))
-        QgsMessageLog.logMessage(text, LOG_TAG, _lvl(level))
+            self.iface.messageBar().pushMessage(LOG_TAG, html.escape(text), level=lvl(level), duration=8)
+        except Exception as exc:  # noqa: BLE001 - the message bar must not crash the plugin
+            QgsMessageLog.logMessage("messageBar selhal: %s" % exc, LOG_TAG, lvl("Warning"))
+        QgsMessageLog.logMessage(text, LOG_TAG, lvl(level))
 
     def _run(self, description, func, on_success):
         if self._task is not None:
-            raise UserError("Právě běží jiná operace – počkejte, nebo ji zrušte tlačítkem Cancel.")
+            raise UserError("Another operation is running - wait for it or cancel it with the Cancel button.")
         task = FuncTask(description, func, lambda r: self._task_ok(on_success, r), self._task_err, self._task_cancelled)
         task.progressChanged.connect(lambda v: self.progress.setValue(int(v)))
         self._task = task
@@ -577,11 +544,11 @@ class ImplicitModellerWindow(QMainWindow):
         self.btn_cancel.hide()
 
     def shutdown(self):
-        """Volá plugin.unload(): zruší běžící úlohu a odpojí signály, aby callbacky nesahaly na zničené widgety."""
+        """Called by plugin.unload(): cancels the running task and disconnects signals so callbacks do not touch destroyed widgets."""
         self._alive = False
         task, self._task = self._task, None
         if task is not None:
-            with contextlib.suppress(RuntimeError):      # C++ objekt úlohy už nemusí existovat
+            with contextlib.suppress(RuntimeError):      # the C++ task object may no longer exist
                 task.cancel()
         for combo in self.findChildren(LayerCombo):
             combo.disconnect_project()
@@ -597,17 +564,17 @@ class ImplicitModellerWindow(QMainWindow):
         if not self._alive:
             return
         self._task_end()
-        QgsMessageLog.logMessage(tb, LOG_TAG, _lvl("Critical"))
+        QgsMessageLog.logMessage(tb, LOG_TAG, lvl("Critical"))
         if isinstance(exc, (ValueError, UserError)):
             self.msg(str(exc), "Warning")
         else:
-            self.msg("Výpočet selhal: %s (podrobnosti v Log Messages)" % exc, "Critical")
+            self.msg("Computation failed: %s (details in Log Messages)" % exc, "Critical")
 
     def _task_cancelled(self):
         if not self._alive:
             return
         self._task_end()
-        self.msg("Operace zrušena.", "Info")
+        self.msg("Operation cancelled.", "Info")
 
     def _cancel_task(self):
         if self._task is not None:
@@ -616,24 +583,24 @@ class ImplicitModellerWindow(QMainWindow):
     @staticmethod
     def _need(layer, what):
         if layer is None:
-            raise UserError("Vyberte vrstvu: %s." % what)
+            raise UserError("Select a layer: %s." % what)
         return layer
 
     @staticmethod
     def _field(combo, what):
         name = combo.field_name()
         if not name:
-            raise UserError("Vyberte pole: %s." % what)
+            raise UserError("Select a field: %s." % what)
         return name
 
     def _read(self, layer, names):
-        """Řádky [(hodnoty...)] z vrstvy; názvy mohou být <geometry X/Y/Z>."""
+        """Rows [(values...)] from the layer; names may be <geometry X/Y/Z>."""
         geom_cols = {GEOM_X: 0, GEOM_Y: 1, GEOM_Z: 2}
         fields = layer.fields()
         idxs = [None if n in geom_cols else fields.lookupField(n) for n in names]
         for n, i in zip(names, idxs):
             if i is not None and i < 0:
-                raise UserError("Ve vrstvě %s chybí pole %s." % (layer.name(), n))
+                raise UserError("Layer %s has no field %s." % (layer.name(), n))
         out = []
         for feat in layer.getFeatures():
             attrs = feat.attributes()
@@ -647,7 +614,7 @@ class ImplicitModellerWindow(QMainWindow):
                     geom = ()
                     g = feat.geometry()
                     if g is not None and not g.isNull():
-                        for pt in g.vertices():      # první vrchol (bod / multibod / ...)
+                        for pt in g.vertices():      # first vertex (point / multipoint / ...)
                             geom = (pt.x(), pt.y(), pt.z() if pt.is3D() else float("nan"))
                             break
                 row.append(geom[geom_cols[n]] if geom else None)
@@ -657,7 +624,7 @@ class ImplicitModellerWindow(QMainWindow):
     def _read_column(self, layer, field):
         return [v for (raw,) in self._read(layer, [field]) for v in [to_float(raw)] if v is not None]
 
-    # ================================================================ téma
+    # ================================================================ theme
     def on_theme(self, text):
         dark = text == "Dark"
         self.bg_button.blockSignals(True)
@@ -679,7 +646,7 @@ class ImplicitModellerWindow(QMainWindow):
         self.view2d.scale = None
         self.view2d.update()
 
-    # ================================================================ 3D seznam
+    # ================================================================ 3D list
     def _refresh_lists(self):
         self.list3d.blockSignals(True)
         self.list3d.clear()
@@ -693,6 +660,8 @@ class ImplicitModellerWindow(QMainWindow):
             it.setData(Qt.ItemDataRole.UserRole, id(o))
             self.list3d.addItem(it)
         self.list3d.blockSignals(False)
+        if hasattr(self, "bm_geo_src"):
+            self._bm_refresh_sources()
 
     def _obj_of(self, item):
         oid = item.data(Qt.ItemDataRole.UserRole)
@@ -733,7 +702,7 @@ class ImplicitModellerWindow(QMainWindow):
             self.viewer.dist = max(1e-3, radius) / math.sin(FOV / 2) * 1.1
             self.viewer._invalidate()
         elif act == a_col:
-            c = QColorDialog.getColor(QColor(*o.color), self, "Barva")
+            c = QgsColorDialog.getColor(QColor(*o.color), self, "Select Color", False)
             if c.isValid():
                 o.color = (c.red(), c.green(), c.blue())
                 self.viewer._invalidate()
@@ -741,17 +710,17 @@ class ImplicitModellerWindow(QMainWindow):
             path, _ = QFileDialog.getSaveFileName(self, "Export OBJ", o.name + ".obj", "Wavefront OBJ (*.obj)")
             if path:
                 write_obj(path, o.verts, o.tris, o.name)
-                self.msg("Exportováno: " + path, "Success")
+                self.msg("Exported: " + path, "Success")
         self._refresh_lists()
 
     def _add_object(self, obj, fit=False):
         self.viewer.add_object(obj, fit=fit)
         self._refresh_lists()
 
-    # ================================================================ topografie
+    # ================================================================ topography
     @guard
     def on_generate_topo(self):
-        layer = self._need(self.topo_layer.layer(), "Topography (DEM, point cloud nebo tabulka bodů)")
+        layer = self._need(self.topo_layer.layer(), "Topography (DEM, point cloud or point table)")
         cells = self.topo_cells.value()
         self._warn_crs(layer)
         if isinstance(layer, QgsRasterLayer):
@@ -770,8 +739,8 @@ class ImplicitModellerWindow(QMainWindow):
     def _warn_crs(self, layer):
         crs, prj = layer.crs(), QgsProject.instance().crs()
         if crs.isValid() and prj.isValid() and crs != prj:
-            self.msg("Vrstva %s má CRS %s, projekt %s. Plugin souřadnice nepřevádí – všechny vstupy musí být "
-                     "ve stejném CRS." % (layer.name(), crs.authid(), prj.authid()), "Warning")
+            self.msg("Layer %s has CRS %s, the project %s. The plugin does not transform coordinates - all inputs must be "
+                     "in the same CRS." % (layer.name(), crs.authid(), prj.authid()), "Warning")
 
     def _points_from_table(self, layer):
         fx, fy, fz = (self._field(self.topo_x, "X"), self._field(self.topo_y, "Y"), self._field(self.topo_z, "Z"))
@@ -782,25 +751,25 @@ class ImplicitModellerWindow(QMainWindow):
             if None not in v:
                 pts.append(tuple(v))
         if len(pts) < 3:
-            raise UserError("Topografie: nalezeno jen %d platných bodů (X, Y, Z musí být číselná pole). "
-                            "Zkontrolujte typy polí (u CSV zapněte „Detect field types“)." % len(pts))
+            raise UserError("Topography: only %d valid points found (X, Y, Z must be numeric fields). "
+                            "Check the field types (for CSV enable \"Detect field types\")." % len(pts))
         return pts, len(rows) - len(pts)
 
     def _topo_from_raster(self, layer, cells):
         ext = layer.extent()
         w, h = ext.width(), ext.height()
         if w <= 0 or h <= 0:
-            raise UserError("DEM má prázdný rozsah.")
+            raise UserError("The DEM has an empty extent.")
         if w >= h:
             nx, ny = cells, max(2, int(round(cells * h / w)))
         else:
             nx, ny = max(2, int(round(cells * w / h))), cells
         block = layer.dataProvider().block(1, ext, nx, ny)
         if block is None or not block.isValid():
-            raise UserError("Z DEM se nepodařilo přečíst data (pásmo 1).")
+            raise UserError("Could not read data from the DEM (band 1).")
         z = [float("nan")] * (nx * ny)
         for r in range(ny):
-            base = (ny - 1 - r) * nx                   # řádek 0 rastru je nahoře, v topografii dole
+            base = (ny - 1 - r) * nx                   # raster row 0 is at the top, in the topography at the bottom
             for c in range(nx):
                 if not block.isNoData(r, c):
                     v = block.value(r, c)
@@ -813,9 +782,9 @@ class ImplicitModellerWindow(QMainWindow):
             raise UserError(str(exc)) from exc
 
     def _points_from_pointcloud(self, layer, max_points):
-        """Body z point cloudu přes QgsPointCloudLayerExporter (paměťová vrstva); nejvýš max_points."""
+        """Points from a point cloud via QgsPointCloudLayerExporter (memory layer); at most max_points."""
         try:
-            from qgis.core import QgsPointCloudLayerExporter     # import až tady: chybějící třída nesmí shodit plugin
+            from qgis.core import QgsPointCloudLayerExporter     # imported here: a missing class must not crash the plugin
             exporter = QgsPointCloudLayerExporter(layer)
             fmt = getattr(QgsPointCloudLayerExporter, "ExportFormat", QgsPointCloudLayerExporter)
             exporter.setFormat(fmt.Memory)
@@ -824,13 +793,13 @@ class ImplicitModellerWindow(QMainWindow):
             exporter.prepareExport()
             exporter.doExport()
             vl = exporter.takeExportedLayer()
-        except Exception as exc:  # noqa: BLE001 – API point cloudu se mezi verzemi liší; chybu ukážeme uživateli
-            QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG, _lvl("Warning"))
-            raise UserError("Point cloud se nepodařilo přečíst (%s). Zkuste ho převést na DEM (Processing) a "
-                            "použít raster." % exc) from exc
+        except Exception as exc:  # noqa: BLE001 - the point cloud API differs between versions; the error is shown to the user
+            QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG, lvl("Warning"))
+            raise UserError("Could not read the point cloud (%s). Try converting it to a DEM (Processing) and "
+                            "use the raster." % exc) from exc
         if vl is None or vl.featureCount() == 0:
-            raise UserError("Z point cloudu nebyly načteny žádné body – počkejte na dokončení indexace vrstvy "
-                            "(ikona v pravém dolním rohu QGIS) nebo ho převeďte na DEM.")
+            raise UserError("No points were loaded from the point cloud - wait until the layer indexing finishes "
+                            "(icon in the lower right corner of QGIS) or convert it to a DEM.")
         pts = []
         for feat in vl.getFeatures():
             for pt in feat.geometry().vertices():
@@ -838,7 +807,7 @@ class ImplicitModellerWindow(QMainWindow):
                     pts.append((pt.x(), pt.y(), pt.z()))
                 break
         if len(pts) < 3:
-            raise UserError("Point cloud neobsahuje použitelné 3D body.")
+            raise UserError("The point cloud contains no usable 3D points.")
         return pts
 
     def _topo_done(self, res):
@@ -846,30 +815,32 @@ class ImplicitModellerWindow(QMainWindow):
         self.topo = topo
         self.viewer.remove_group("topography")
         v, t = topo.to_mesh()
-        self._add_object(SceneObject("Topography", "topography", v, t, color=self.topo_color.rgb(), pickable=True),
-                         fit=True)
-        extra = " (%d řádků s neplatnými hodnotami vynecháno)" % skipped if skipped else ""
-        self.msg("Topografie vytvořena: %d × %d uzlů%s." % (topo.nx, topo.ny, extra), "Success")
+        step = int(math.ceil(math.sqrt(len(t) / 3000.0))) if len(t) > 3000 else 1
+        lod = topo.to_mesh(step) if step > 1 else None       # coarse mesh for smooth rotation
+        self._add_object(SceneObject("Topography", "topography", v, t, color=self.topo_color.rgb(), pickable=True,
+                                     lod=lod), fit=True)
+        extra = " (%d rows with invalid values skipped)" % skipped if skipped else ""
+        self.msg("Topography created: %d x %d nodes%s." % (topo.nx, topo.ny, extra), "Success")
         self.tabs.setCurrentIndex(0)
 
-    # ================================================================ řezy
+    # ================================================================ sections
     @guard
     def on_create_section(self):
         if self.viewer.is_digitizing():
             self.viewer.cancel_digitizing()
             return
         if not any(o.pickable for o in self.viewer.objects):
-            self.msg("V 3D zatím není žádný povrch pro přichytávání – body se umístí do vodorovné roviny. "
-                     "Nejdřív vytvořte topografii.", "Warning")
+            self.msg("There is no surface to snap to in 3D yet - points will be placed on a horizontal plane. "
+                     "Create the topography first.", "Warning")
         self.tabs.setCurrentIndex(0)
         self.btn_section.setText("Cancel digitizing")
         self.viewer.start_digitizing()
         self.viewer.setFocus()
-        self.status.setText("Digitalizace řezu: klikejte do 3D pohledu, pravé tlačítko nebo Enter = dokončit.")
+        self.status.setText("Section digitising: click in the 3D view; right click or Enter = finish.")
 
     def _dig_cancelled(self):
         self.btn_section.setText("Create Section")
-        self.status.setText("Digitalizace řezu ukončena.")
+        self.status.setText("Section digitising finished.")
 
     @guard
     def on_section_digitized(self, pts):
@@ -884,10 +855,10 @@ class ImplicitModellerWindow(QMainWindow):
         it.setData(Qt.ItemDataRole.UserRole, sec.name)
         self.list2d.addItem(it)
         self.list2d.setCurrentItem(it)
-        self.msg("%s vytvořen (délka %.1f m)." % (sec.name, sec.length), "Success")
+        self.msg("%s created (length %.1f m)." % (sec.name, sec.length), "Success")
 
     def _drop_section(self, name, remove_3d=True, remove_2d=True):
-        """Odstraní řez ze všech míst, kde je evidován (3D scéna, 2D seznam, self.sections)."""
+        """Removes the section everywhere it is registered (3D scene, 2D list, self.sections)."""
         for sec, obj in list(self.sections):
             if sec.name != name:
                 continue
@@ -913,7 +884,7 @@ class ImplicitModellerWindow(QMainWindow):
             self.view2d.clear()
             return
         prof = sec.drill_profile(self.plot_segs, self.buffer_spin.value()) if self.plot_segs else []
-        self.view2d.set_section(sec, prof)
+        self.view2d.set_section(sec, prof, self._bm_rects_for(sec))
 
     def _menu2d(self, pos):
         item = self.list2d.itemAt(pos)
@@ -929,29 +900,29 @@ class ImplicitModellerWindow(QMainWindow):
         if act is None or sec is None:
             return
         if act == a_rm:
-            self._drop_section(name)              # odstraní i 3D objekt řezu
+            self._drop_section(name)              # also removes the 3D object of the section
         elif act == a_png:
             self.list2d.setCurrentItem(item)
             self._refresh_2d()
             path, _ = QFileDialog.getSaveFileName(self, "Export PNG", name + ".png", "PNG (*.png)")
             if path:
                 self.view2d.grab().save(path)
-                self.msg("Exportováno: " + path, "Success")
+                self.msg("Exported: " + path, "Success")
         elif act == a_csv:
             path, _ = QFileDialog.getSaveFileName(self, "Export CSV", name + ".csv", "CSV (*.csv)")
             if path:
                 with open(path, "w", newline="", encoding="utf-8") as fh:
                     fh.write(sec.profile_csv())
-                self.msg("Exportováno: " + path, "Success")
+                self.msg("Exported: " + path, "Success")
 
-    # ================================================================ vrty
+    # ================================================================ drillholes
     def _read_drill_tables(self):
         collar = self._need(self.collar_layer.layer(), "Collar")
         d = DrillholeData()
         d.load_collars(self._read(collar, [self._field(self.c_id, "Collar HoleID"), self._field(self.c_x, "Collar X"),
                                            self._field(self.c_y, "Collar Y"), self._field(self.c_z, "Collar Z")]))
         if not d.collars:
-            raise UserError("Collar: žádný platný řádek. Zkontrolujte mapování polí a jejich číselný typ.")
+            raise UserError("Collar: no valid row. Check the field mapping and that the fields are numeric.")
         survey = self.survey_layer.layer()
         if survey is not None:
             d.load_survey(self._read(survey, [self._field(self.s_id, "Survey HoleID"),
@@ -959,7 +930,7 @@ class ImplicitModellerWindow(QMainWindow):
                                               self._field(self.s_dip, "Survey Dip"),
                                               self._field(self.s_az, "Survey Azimuth")]))
         else:
-            d.warnings.append("Survey není zvolen – všechny vrty budou svislé.")
+            d.warnings.append("No Survey selected - all holes will be vertical.")
         geo = self.geo_layer.layer()
         if geo is not None:
             gfields = [self._field(self.g_id, "Geology HoleID"), self._field(self.g_from, "Geology From"),
@@ -986,7 +957,7 @@ class ImplicitModellerWindow(QMainWindow):
     def _drill_done(self, d, then):
         self.drill = d
         self.lith_colors.update({k: v for k, v in category_colors(d.lithologies).items() if k not in self.lith_colors})
-        # chronologie: zachovat stávající pořadí, nové litologie přidat dolů
+        # chronology: keep the existing order, append new lithologies at the bottom
         keep = [self.chrono.item(i).text() for i in range(self.chrono.count())]
         self.chrono.clear()
         for lith in [x for x in keep if x in d.lithologies] + [x for x in d.lithologies if x not in keep]:
@@ -998,12 +969,12 @@ class ImplicitModellerWindow(QMainWindow):
             it.setIcon(QIcon(pm))
         self.lw_lith.clear()
         self.lw_lith.addItems(d.lithologies)
-        txt = "Get Data: %d vrtů, %d geologických a %d assay intervalů." % (
+        txt = "Get Data: %d holes, %d geology and %d assay intervals." % (
             len(d.collars), len(d.geology), len(d.assays))
         for w in d.warnings[:6]:
-            QgsMessageLog.logMessage(w, LOG_TAG, _lvl("Warning"))
+            QgsMessageLog.logMessage(w, LOG_TAG, lvl("Warning"))
         if d.warnings:
-            txt += " Upozornění: " + "; ".join(d.warnings[:3]) + (" …" if len(d.warnings) > 3 else "")
+            txt += " Warnings: " + "; ".join(d.warnings[:3]) + (" …" if len(d.warnings) > 3 else "")
         self.msg(txt, "Warning" if d.warnings else "Success")
         if then:
             then()
@@ -1018,21 +989,21 @@ class ImplicitModellerWindow(QMainWindow):
         legend = None
         if self.chk_cat.isChecked():
             if not d.geology:
-                raise UserError("Categoric: není načtena žádná geologická tabulka (Geology + pole Lithology) – "
-                                "znovu stiskněte Get Data po jejich zvolení.")
+                raise UserError("Categoric: no geology table is loaded (Geology + Lithology field) - "
+                                "press Get Data again after selecting them.")
             for p0, p1, lith in d.interval_segments(d.geology):
                 segs.append((p0, p1, self.lith_colors.get(lith, (150, 150, 150))))
             legend = {"title": "Lithology",
                       "items": [(name, self.lith_colors.get(name, (150, 150, 150))) for name in d.lithologies]}
         elif self.chk_num.isChecked():
             if not d.assays:
-                raise UserError("Numeric: není načtena žádná assay tabulka (Assay + pole Assay) – "
-                                "znovu stiskněte Get Data po jejím zvolení.")
+                raise UserError("Numeric: no assay table is loaded (Assay + Assay field) - "
+                                "press Get Data again after selecting them.")
             vals = sorted(v for *_, v in d.assays)
             lo, hi = percentile(vals, 2), percentile(vals, 98)
-            if hi <= lo:                       # 2.–98. percentil splývá → celý rozsah
+            if hi <= lo:                       # the 2nd-98th percentiles coincide: use the full range
                 lo, hi = vals[0], vals[-1]
-            if hi <= lo:                       # všechny hodnoty stejné
+            if hi <= lo:                       # all values equal
                 hi = lo + 1.0
             for p0, p1, v in d.interval_segments(d.assays):
                 segs.append((p0, p1, ramp_color((v - lo) / (hi - lo))))
@@ -1050,16 +1021,16 @@ class ImplicitModellerWindow(QMainWindow):
         self.viewer._invalidate()
         self._refresh_2d()
         self.tabs.setCurrentIndex(0)
-        self.msg("Vykresleno %d úseků vrtů." % len(segs), "Success")
+        self.msg("Plotted %d hole segments." % len(segs), "Success")
 
     @guard
     def on_view_table(self, layer_combo):
-        layer = self._need(layer_combo.layer(), "tabulka")
+        layer = self._need(layer_combo.layer(), "table")
         names = [f.name() for f in layer.fields()]
         self.table.clear()
         self.table.setColumnCount(len(names))
         self.table.setHorizontalHeaderLabels(names)
-        limit = max(200, min(5000, 100000 // max(1, len(names))))   # nejvýš ~100 000 buněk
+        limit = max(200, min(5000, 100000 // max(1, len(names))))   # at most ~100,000 cells
         rows = []
         for i, feat in enumerate(layer.getFeatures()):
             if i >= limit:
@@ -1071,14 +1042,14 @@ class ImplicitModellerWindow(QMainWindow):
             for c, v in enumerate(row):
                 self.table.setItem(r, c, QTableWidgetItem("" if v is None or str(v) == "NULL" else str(v)))
         self.table.setUpdatesEnabled(True)
-        note = ", zobrazeno prvních %d" % limit if layer.featureCount() > limit else ""
-        self.table_title.setText("Table: %s (%d řádků%s)" % (layer.name(), len(rows), note))
+        note = ", showing the first %d" % limit if layer.featureCount() > limit else ""
+        self.table_title.setText("Table: %s (%d rows%s)" % (layer.name(), len(rows), note))
         self.tabs.setCurrentIndex(3)
 
     # ================================================================ wireframing
     def _require_drill(self):
         if self.drill is None or not self.drill.trajectories:
-            raise UserError("Nejdřív načtěte data vrtů tlačítkem Get Data (Drillholes).")
+            raise UserError("Load the drillhole data first with the Get Data button (Drillholes).")
         return self.drill
 
     def _model_common(self):
@@ -1092,7 +1063,7 @@ class ImplicitModellerWindow(QMainWindow):
         if group in ("model", "gradeshell"):
             self.viewer.remove_group(group)
             self._refresh_lists()
-        if group == "lithology":                       # nové těleso nahradí stejnojmenné
+        if group == "lithology":                       # a new body replaces the one with the same name
             for old in [o for o in self.viewer.objects if o.group == group and o.name in {b[0] for b in bodies}]:
                 self.viewer.remove_object(old)
         for i, (name, v, t) in enumerate(bodies):
@@ -1100,8 +1071,8 @@ class ImplicitModellerWindow(QMainWindow):
             self._add_object(SceneObject(name, group, v, t, color=col, opacity=opacity, pickable=True))
         self.viewer.fit()
         for note in accel.pop_notes():
-            QgsMessageLog.logMessage(note, LOG_TAG, _lvl("Warning"))
-        txt = "Vytvořeno %d těles (%.1f s, %s)." % (len(bodies), time.time() - self._t0, accel.engine_name())
+            QgsMessageLog.logMessage(note, LOG_TAG, lvl("Warning"))
+        txt = "Created %d bodies (%.1f s, %s)." % (len(bodies), time.time() - self._t0, accel.engine_name())
         if warns:
             txt += " " + " ".join(warns[:3])
         self.msg(txt, "Warning" if warns else "Success")
@@ -1112,7 +1083,7 @@ class ImplicitModellerWindow(QMainWindow):
         d, topo_fn, ztop = self._model_common()
         order = [self.chrono.item(i).text() for i in range(self.chrono.count())]
         if len(order) < 2:
-            raise UserError("Chronology obsahuje méně než dvě litologie – načtěte Geology a stiskněte Get Data.")
+            raise UserError("The chronology contains fewer than two lithologies - load Geology and press Get Data.")
         res, smooth = self.res_combo.currentText(), self.smooth_combo.currentData()
 
         def work(progress, cancelled):
@@ -1130,7 +1101,7 @@ class ImplicitModellerWindow(QMainWindow):
         d, topo_fn, ztop = self._model_common()
         lith = self.lw_lith.currentText()
         if not lith:
-            raise UserError("Žádná litologie – načtěte Geology a stiskněte Get Data.")
+            raise UserError("No lithology - load Geology and press Get Data.")
         smooth = 1e-4 if self.lw_type.currentText() == "Vein" else 1e-3
         res = self.res_combo.currentText()
 
@@ -1151,9 +1122,9 @@ class ImplicitModellerWindow(QMainWindow):
         field = self._field(self.gs_grade, "Grade")
         lo, hi, step = self.gs_min.value(), self.gs_max.value(), self.gs_int.value()
         if hi < lo:
-            raise UserError("Grade Shells: Max je menší než Min.")
+            raise UserError("Grade Shells: Max is smaller than Min.")
         if not step > 0:
-            raise UserError("Grade Shells: Interval musí být kladný.")
+            raise UserError("Grade Shells: Interval must be positive.")
         ths = []
         v = lo
         while v <= hi + 1e-12 and len(ths) < 12:
@@ -1162,16 +1133,16 @@ class ImplicitModellerWindow(QMainWindow):
         rows = self._read(assay, [self._field(self.a_id, "Assay HoleID"), self._field(self.a_from, "Assay From"),
                                   self._field(self.a_to, "Assay To"), field])
         res = self.res_combo.currentText()
-        tmp = DrillholeData()                  # načtení a kontrola dat hned, v hlavním vlákně (je to rychlé)
+        tmp = DrillholeData()                  # load and check the data right away in the main thread (it is fast)
         tmp.load_assays(rows)
         if not tmp.assays:
-            raise UserError("Grade Shells: pole %s nemá žádné platné číselné intervaly. %s"
+            raise UserError("Grade Shells: field %s has no valid numeric intervals. %s"
                             % (field, " ".join(tmp.warnings[:2])))
         for w in tmp.warnings[:3]:
-            QgsMessageLog.logMessage(w, LOG_TAG, _lvl("Warning"))
+            QgsMessageLog.logMessage(w, LOG_TAG, lvl("Warning"))
         values = [v for *_, v in tmp.assays]
         if not any(min(values) < t <= max(values) for t in ths):
-            raise UserError("Grade Shells: žádný práh (%g … %g) neleží v rozsahu dat %g … %g."
+            raise UserError("Grade Shells: no threshold (%g ... %g) lies within the data range %g ... %g."
                             % (ths[0], ths[-1], min(values), max(values)))
 
         def work(progress, cancelled):
@@ -1188,7 +1159,7 @@ class ImplicitModellerWindow(QMainWindow):
         self._run("Generating grade shells", work, done)
 
     def on_browse_dxf(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Wireframe", "", "DXF (*.dxf);;Všechny soubory (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Wireframe", "", "DXF (*.dxf);;All files (*)")
         if path:
             self.wf_path.setText(path)
             if not self.wf_name.text():
@@ -1198,7 +1169,7 @@ class ImplicitModellerWindow(QMainWindow):
     def on_import_wireframe(self):
         path = self.wf_path.text().strip()
         if not path or not os.path.isfile(path):
-            raise UserError("Soubor wireframu neexistuje: %r" % path)
+            raise UserError("The wireframe file does not exist: %r" % path)
         name = self.wf_name.text().strip() or os.path.splitext(os.path.basename(path))[0]
 
         def work(progress, cancelled):
@@ -1211,28 +1182,37 @@ class ImplicitModellerWindow(QMainWindow):
             col = PALETTE[(idx + 3) % len(PALETTE)]
             segs = [(a, b, col) for pl in res.polylines for a, b in zip(pl, pl[1:])]
             if not res.triangles and not segs:
-                raise UserError("Soubor neobsahuje žádnou podporovanou geometrii.")
+                raise UserError("The file contains no supported geometry.")
             self._add_object(SceneObject(name, "wireframe", res.vertices, res.triangles, segs=segs, color=col,
                                          seg_width=1.5, pickable=True), fit=True)
-            self.msg("Wireframe „%s“ importován: %d trojúhelníků, %d lomených čar. "
-                     "Souřadnice se berou tak, jak jsou (bez převodu CRS)."
+            self.msg("Wireframe \"%s\" imported: %d triangles, %d polylines. "
+                     "Coordinates are used as they are (no CRS transformation)."
                      % (name, len(res.triangles), len(res.polylines)), "Success")
             self.tabs.setCurrentIndex(0)
 
         self._run("Importing wireframe", work, done)
 
-    # ================================================================ grafy
-    def _stats_inputs(self, layer_combo, field_combo):
-        layer = self._need(layer_combo.layer(), "Table")
-        field = self._field(field_combo, "Field")
-        vals = self._read_column(layer, field)
+    # ================================================================ charts
+    def _stats_inputs(self, layer_combo, field_combo, source_combo, attr_combo):
+        """(source name, field, values) from a QGIS table or from the active blocks of the block model."""
+        if source_combo.currentText() == "Block model":
+            field = attr_combo.currentText()
+            if not field:
+                raise UserError("Choose a block attribute (create and estimate the block model first).")
+            vals = self._bm_column_values(field)
+            name = "Block Model"
+        else:
+            layer = self._need(layer_combo.layer(), "Table")
+            field = self._field(field_combo, "Field")
+            vals = self._read_column(layer, field)
+            name = layer.name()
         if not vals:
-            raise UserError("Pole %s nemá žádné číselné hodnoty." % field)
-        return layer, field, vals
+            raise UserError("Field %s has no numeric values." % field)
+        return name, field, vals
 
     @guard
     def on_show_stats(self):
-        layer, field, vals = self._stats_inputs(self.bs_layer, self.bs_field)
+        source, field, vals = self._stats_inputs(self.bs_layer, self.bs_field, self.bs_source, self.bs_battr)
         cut = self.bs_cut.value()
         s = stats.describe(vals, cut, self.bs_mode.currentText())
         self.table.clear()
@@ -1242,16 +1222,16 @@ class ImplicitModellerWindow(QMainWindow):
         for r, (k, v) in enumerate(s.items()):
             self.table.setItem(r, 0, QTableWidgetItem(k))
             self.table.setItem(r, 1, QTableWidgetItem(repr(v)))
-        self.table_title.setText("Basic Stats – %s.%s (Top Cut %g, %s)" % (layer.name(), field, cut,
+        self.table_title.setText("Basic Stats - %s.%s (Top Cut %g, %s)" % (source, field, cut,
                                                                            self.bs_mode.currentText()))
         self.tabs.setCurrentIndex(3)
 
     @guard
     def on_histogram(self):
-        layer, field, vals = self._stats_inputs(self.h_layer, self.h_field)
+        source, field, vals = self._stats_inputs(self.h_layer, self.h_field, self.h_source, self.h_battr)
         vmin = None if self.h_min.value() <= self.h_min.minimum() else self.h_min.value()
         edges, counts = stats.histogram(vals, self.h_bins.value(), self.h_cut.value(), vmin)
-        title = "Histogram – %s.%s (Top Cut %g)" % (layer.name(), field, self.h_cut.value())
+        title = "Histogram - %s.%s (Top Cut %g)" % (source, field, self.h_cut.value())
         self.chart.set_histogram(edges, counts, field, title)
         self.tabs.setCurrentIndex(2)
 
@@ -1266,15 +1246,15 @@ class ImplicitModellerWindow(QMainWindow):
                 xs.append(a)
                 ys.append(b)
         if len(xs) < 2:
-            raise UserError("Scatter Plot: méně než dva platné body.")
+            raise UserError("Scatter Plot: fewer than two valid points.")
         self.chart.set_scatter(xs, ys, stats.linear_fit(xs, ys), fx, fy)
         self.tabs.setCurrentIndex(2)
 
-    # ================================================================ ostatní
+    # ================================================================ other
     @guard
     def on_clear_3d(self):
-        if QMessageBox.question(self, "Clear 3D", "Odstranit všechny objekty z 3D pohledu "
-                                "(včetně řezů a jejich 2D náhledů)?") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, "Clear 3D", "Remove all objects from the 3D view "
+                                "(including sections and their 2D previews)?") != QMessageBox.StandardButton.Yes:
             return
         self.viewer.clear()
         self.topo = None
@@ -1297,6 +1277,8 @@ class ImplicitModellerWindow(QMainWindow):
                 cfg["widgets"][k] = w.color().name()
             elif isinstance(w, QComboBox):
                 cfg["widgets"][k] = w.currentText()
+            elif isinstance(w, QLineEdit):
+                cfg["widgets"][k] = w.text()
             elif isinstance(w, QCheckBox):
                 cfg["widgets"][k] = w.isChecked()
             elif isinstance(w, (QDoubleSpinBox, QSpinBox)):
@@ -1305,24 +1287,24 @@ class ImplicitModellerWindow(QMainWindow):
 
     @guard
     def on_save_config(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Uložit nastavení", "implicit_modeller.json", "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save settings", "implicit_modeller.json", "JSON (*.json)")
         if path:
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump(self._config_dict(), fh, indent=2, ensure_ascii=False)
-            self.msg("Nastavení uloženo: " + path, "Success")
+            self.msg("Settings saved: " + path, "Success")
 
     @guard
     def on_load_config(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Načíst nastavení", "", "JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Load settings", "", "JSON (*.json)")
         if not path:
             return
         try:
             with open(path, encoding="utf-8") as fh:
                 cfg = json.load(fh)
         except (OSError, ValueError) as exc:
-            raise UserError("Soubor nastavení nelze načíst: %s" % exc) from exc
+            raise UserError("The settings file cannot be read: %s" % exc) from exc
         if not isinstance(cfg, dict) or not isinstance(cfg.get("widgets", {}), dict):
-            raise UserError("Soubor nenáleží pluginu Implicit Modeller (neočekávaná struktura).")
+            raise UserError("The file does not belong to the Implicit Modeller plugin (unexpected structure).")
         wd = cfg.get("widgets", {})
         skipped = []
 
@@ -1341,6 +1323,10 @@ class ImplicitModellerWindow(QMainWindow):
                     if i < 0:
                         raise ValueError
                     w.setCurrentIndex(i)
+                elif isinstance(w, QLineEdit):
+                    if not isinstance(v, str):
+                        raise ValueError
+                    w.setText(v[:200])
                 elif isinstance(w, QCheckBox):
                     w.setChecked(bool(v))
                 elif isinstance(w, (QDoubleSpinBox, QSpinBox)):
@@ -1350,7 +1336,7 @@ class ImplicitModellerWindow(QMainWindow):
             except (ValueError, TypeError):
                 skipped.append(key)
 
-        # nejdřív vrstvy (naplní pole), potom pole, nakonec zbytek
+        # layers first (they fill the fields), then fields, then the rest
         for stage in (0, 1, 2):
             for key, w in self._persist.items():
                 if key not in wd:
@@ -1371,7 +1357,7 @@ class ImplicitModellerWindow(QMainWindow):
             for name in chrono:
                 if isinstance(name, str):
                     self.chrono.addItem(name)
-        text = "Nastavení načteno (vrstvy se hledají podle názvu)."
+        text = "Settings loaded (layers are looked up by name)."
         if skipped:
-            text += " Nepodařilo se nastavit: %s." % ", ".join(skipped[:6])
+            text += " Could not set: %s." % ", ".join(skipped[:6])
         self.msg(text, "Warning" if skipped else "Success")

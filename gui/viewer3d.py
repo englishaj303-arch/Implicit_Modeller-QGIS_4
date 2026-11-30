@@ -1,9 +1,9 @@
-"""Jednoduchý 3D prohlížeč vykreslovaný softwarově přes QPainter.
+"""Simple software-rendered 3D viewer based on QPainter.
 
-Důvod: plugin nesmí mít externí závislosti (žádné PyVista/VTK/OpenGL). Prohlížeč
-používá malířův algoritmus (řazení trojúhelníků podle hloubky) a plochý stínování;
-při otáčení se kvůli plynulosti vykresluje zjednodušená verze, po puštění myši
-plná kvalita.
+Reason: the plugin must not have external dependencies (no PyVista/VTK/OpenGL). The viewer
+uses the painter's algorithm (triangles sorted by depth) and flat shading;
+while rotating, a simplified version is drawn for smoothness and the full
+quality version after the mouse is released.
 """
 import math
 
@@ -18,7 +18,7 @@ FOV = math.radians(40.0)
 
 class SceneObject:
     def __init__(self, name, group, verts=None, tris=None, segs=None, color=(160, 160, 160),
-                 opacity=1.0, pickable=False, seg_width=3.0):
+                 opacity=1.0, pickable=False, seg_width=3.0, lod=None, tri_colors=None):
         self.name = name
         self.group = group
         self.verts = verts or []
@@ -30,6 +30,9 @@ class SceneObject:
         self.seg_width = seg_width
         self.visible = True
         self._normals = None
+        self.lod = lod                  # optional coarse mesh (verts, tris) used while rotating
+        self.tri_colors = tri_colors    # optional per-triangle colours (block models)
+        self._lod_normals = None
         pts = list(self.verts)
         for a, b, _ in self.segs:
             pts.append(a)
@@ -41,19 +44,30 @@ class SceneObject:
         else:
             self.bounds = None
 
+    def mesh(self, fast):
+        """(verts, tris, normals) to draw: the coarse LOD in fast mode when available."""
+        if fast and self.lod is not None:
+            if self._lod_normals is None:
+                self._lod_normals = self._face_normals(self.lod[0], self.lod[1])
+            return self.lod[0], self.lod[1], self._lod_normals
+        return self.verts, self.tris, self.normals()
+
     def normals(self):
         if self._normals is None:
-            ns = []
-            v = self.verts
-            for a, b, c in self.tris:
-                ax, ay, az = v[a]
-                ux, uy, uz = v[b][0] - ax, v[b][1] - ay, v[b][2] - az
-                wx, wy, wz = v[c][0] - ax, v[c][1] - ay, v[c][2] - az
-                nx, ny, nz = uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx
-                ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
-                ns.append((nx / ln, ny / ln, nz / ln))
-            self._normals = ns
+            self._normals = self._face_normals(self.verts, self.tris)
         return self._normals
+
+    @staticmethod
+    def _face_normals(v, tris):
+        ns = []
+        for a, b, c in tris:
+            ax, ay, az = v[a]
+            ux, uy, uz = v[b][0] - ax, v[b][1] - ay, v[b][2] - az
+            wx, wy, wz = v[c][0] - ax, v[c][1] - ay, v[c][2] - az
+            nx, ny, nz = uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx
+            ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+            ns.append((nx / ln, ny / ln, nz / ln))
+        return ns
 
 
 class _Basis:
@@ -61,7 +75,7 @@ class _Basis:
 
 
 class Viewer3D(QWidget):
-    digitized = pyqtSignal(list)       # [(x,y,z), ...] dokončená trasa
+    digitized = pyqtSignal(list)       # [(x,y,z), ...] finished trace
     digitizingCancelled = pyqtSignal()
     statusMessage = pyqtSignal(str)
 
@@ -91,7 +105,7 @@ class Viewer3D(QWidget):
         self._settle.timeout.connect(self._finish_interaction)
         self.setMouseTracking(False)
 
-    # ------------------------------------------------------------ scéna
+    # ------------------------------------------------------------ scene
     def add_object(self, obj, fit=False):
         self.objects.append(obj)
         self._invalidate()
@@ -186,16 +200,16 @@ class Viewer3D(QWidget):
                     cy - f * (vx * ux + vy * uy + vz * uz) / zc, zc))
         return out
 
-    # ------------------------------------------------------------ kreslení
-    def _style(self, rgb, level, alpha, width=None):
-        key = (rgb, level, alpha, width)
+    # ------------------------------------------------------------ drawing
+    def _style(self, rgb, level, alpha, width=None, edge=0.6):
+        key = (rgb, level, alpha, width, edge)
         v = self._brush_cache.get(key)
         if v is None:
             k = 0.45 + 0.55 * level / 15.0
             c = QColor(min(255, int(rgb[0] * k)), min(255, int(rgb[1] * k)), min(255, int(rgb[2] * k)),
                        int(255 * alpha))
             if width is None:
-                v = (QBrush(c), QPen(c, 0.6))
+                v = (QBrush(c), QPen(c, edge))
             else:
                 pen = QPen(c, width)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -209,20 +223,24 @@ class Viewer3D(QWidget):
         B = self._basis()
         items = []
         fwd = B.fwd
-        max_tris = 6000 if fast else 10 ** 9
-        total_tris = sum(len(o.tris) for o in self.objects if o.visible)
+        max_tris = 12000 if fast else 10 ** 9
+        total_tris = sum(len(o.mesh(fast)[1]) for o in self.objects if o.visible)
         stride = max(1, int(math.ceil(total_tris / max_tris))) if total_tris > max_tris else 1
+        # when triangles are skipped (stride > 1) the kept ones are outlined with a thick pen of the same colour,
+        # so the skipped neighbours do not leave transparent holes while rotating
+        edge = min(6.0, 0.6 + 1.2 * (stride - 1)) if stride > 1 else 0.6
         w, h = B.w, B.h
         for o in self.objects:
             if not o.visible:
                 continue
             if o.tris:
-                P = self._project(o.verts, B)
-                ns = o.normals()
+                verts, tris, ns = o.mesh(fast)
+                tc = o.tri_colors if (o.tri_colors is not None and len(o.tri_colors) == len(tris)) else None
+                P = self._project(verts, B)
                 rgb = tuple(o.color)
                 al = o.opacity
-                for t in range(0, len(o.tris), stride):
-                    a, b, c = o.tris[t]
+                for t in range(0, len(tris), stride):
+                    a, b, c = tris[t]
                     pa, pb, pc = P[a], P[b], P[c]
                     if pa is None or pb is None or pc is None:
                         continue
@@ -232,7 +250,7 @@ class Viewer3D(QWidget):
                     n = ns[t]
                     lvl = int(abs(n[0] * fwd[0] + n[1] * fwd[1] + n[2] * fwd[2]) * 15)
                     items.append(((pa[2] + pb[2] + pc[2]) / 3.0, 0, (pa[0], pa[1], pb[0], pb[1], pc[0], pc[1]),
-                                  rgb, lvl, al, None))
+                                  tc[t] if tc is not None else rgb, lvl, al, edge))
             if o.segs:
                 flat = []
                 for a, b, _ in o.segs:
@@ -248,7 +266,7 @@ class Viewer3D(QWidget):
         items.sort(key=lambda it: -it[0])
         for _depth, kind, c, rgb, lvl, al, wd in items:
             if kind == 0:
-                br, pen = self._style(rgb, lvl, al)
+                br, pen = self._style(rgb, lvl, al, None, wd)
                 painter.setBrush(br)
                 painter.setPen(pen)
                 painter.drawPolygon(QPolygonF([QPointF(c[0], c[1]), QPointF(c[2], c[3]), QPointF(c[4], c[5])]))
@@ -373,8 +391,8 @@ class Viewer3D(QWidget):
         p.setPen(QColor(255, 255, 255) if self.dark else QColor(0, 0, 0))
         p.setFont(QFont("Sans", 9))
         p.drawText(QPointF(10, self.height() - 10),
-                   "Řez: levý klik = přidat bod (Shift = bez přichytávání) · "
-                   "pravý klik / Enter = dokončit · Esc = zrušit")
+                   "Section: left click = add point (Shift = no snapping) · "
+                   "right click / Enter = finish · Esc = cancel")
         if not self._digit:
             return
         P = self._project(self._digit, B)
@@ -441,11 +459,11 @@ class Viewer3D(QWidget):
                 snap = not bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
                 pt = self.pick(pos.x(), pos.y(), snap)
                 if pt is None:
-                    self.statusMessage.emit("Do kliknutého místa nelze řez umístit.")
+                    self.statusMessage.emit("The section cannot be placed at the clicked location.")
                 else:
                     self._digit.append(pt[:3])
-                    self.statusMessage.emit("Bod %d: %.2f, %.2f, %.2f%s" % (
-                        len(self._digit), pt[0], pt[1], pt[2], " (přichyceno)" if pt[3] else ""))
+                    self.statusMessage.emit("Point %d: %.2f, %.2f, %.2f%s" % (
+                        len(self._digit), pt[0], pt[1], pt[2], " (snapped)" if pt[3] else ""))
                     self.update()
             elif btn == Qt.MouseButton.RightButton:
                 self.finish_digitizing()
@@ -502,8 +520,8 @@ class Viewer3D(QWidget):
 
     # ------------------------------------------------------------ picking
     def pick(self, sx, sy, snap=True, snap_px=12.0):
-        """Vrací (x,y,z,snapped) nebo None. Přichytává k vrcholům pickovatelných sítí,
-        jinak protíná paprsek s trojúhelníky, jinak s vodorovnou rovinou ve výšce cíle."""
+        """Returns (x,y,z,snapped) or None. Snaps to vertices of pickable meshes,
+        otherwise intersects the ray with triangles, otherwise with a horizontal plane at the target height."""
         B = self._basis()
         pick_objs = [o for o in self.objects if o.visible and o.pickable and o.tris]
         if snap:
@@ -525,7 +543,7 @@ class Viewer3D(QWidget):
         best_t = None
         for obj in pick_objs:
             if obj.bounds and not self._ray_hits_box(o, d, obj.bounds):
-                continue                       # paprsek míjí celý objekt – netestovat trojúhelníky
+                continue                       # the ray misses the whole object - do not test its triangles
             v = obj.verts
             for a, b, c in obj.tris:
                 t = self._ray_tri(o, d, v[a], v[b], v[c])
@@ -541,7 +559,7 @@ class Viewer3D(QWidget):
 
     @staticmethod
     def _ray_hits_box(o, d, b):
-        """Rychlý test paprsek × kvádr (slab method)."""
+        """Fast ray x box test (slab method)."""
         tmin, tmax = 0.0, float("inf")
         for i in range(3):
             lo, hi = b[2 * i], b[2 * i + 1]

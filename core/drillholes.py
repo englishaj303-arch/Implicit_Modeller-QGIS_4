@@ -1,4 +1,4 @@
-"""Datový model vrtů, validace a downhole survey (metoda minimální křivosti)."""
+"""Drillhole data model, validation and downhole survey (minimum curvature method)."""
 import bisect
 import math
 
@@ -9,25 +9,23 @@ MAX_SAMPLES_PER_INTERVAL = 500
 
 
 class Trajectory:
-    """Prostorová trajektorie jednoho vrtu.
+    """Spatial trajectory of one drillhole.
 
-    stations: [(depth, dip, azimuth)] seřazené podle hloubky.
-    dip: ve stupních; dip_negative_down=True -> -90 = svisle dolů (konvence
-         Leapfrog/Surpac), False -> +90 = svisle dolů.
-    azimuth: stupně od severu po směru hodinových ručiček.
+    stations: [(depth, dip, azimuth)] sorted by depth.
+    dip: in degrees; dip_negative_down=True -> -90 = vertically down (Leapfrog/Surpac
+         convention), False -> +90 = vertically down.
+    azimuth: degrees from north, clockwise.
     """
 
     def __init__(self, x, y, z, stations, total_depth=0.0, dip_negative_down=True):
         self.collar = (x, y, z)
-        self.warnings = []
         st = []
-        for s in sorted(stations):          # duplicitní hloubky měření se slučují (platí první)
+        for s in sorted(stations):          # duplicate measurement depths are merged (the first one wins)
             if st and abs(s[0] - st[-1][0]) < 1e-9:
                 continue
             st.append(s)
         if not st:
-            st = [(0.0, -90.0 if dip_negative_down else 90.0, 0.0)]
-            self.warnings.append("bez měření survey – vrt považován za svislý")
+            st = [(0.0, -90.0 if dip_negative_down else 90.0, 0.0)]      # no survey: vertical hole
         if st[0][0] > 0:
             st.insert(0, (0.0, st[0][1], st[0][2]))
         last = st[-1][0]
@@ -36,7 +34,6 @@ class Trajectory:
             st.append((total_depth, st[-1][1], st[-1][2]))
         elif len(st) == 1:
             st.append((last + 1.0, st[0][1], st[0][2]))
-        self.total_depth = st[-1][0]
         self._dirs = [self._direction(d, a, dip_negative_down) for _, d, a in st]
         self.depths = [s[0] for s in st]
         self.points = [(x, y, z)]
@@ -46,7 +43,7 @@ class Trajectory:
 
     @staticmethod
     def _direction(dip, az, neg_down):
-        d = math.radians(dip if neg_down else -dip)  # znaménko: záporné = dolů
+        d = math.radians(dip if neg_down else -dip)  # sign: negative = down
         a = math.radians(az)
         return (math.sin(a) * math.cos(d), math.cos(a) * math.cos(d), math.sin(d))
 
@@ -62,7 +59,7 @@ class Trajectory:
         md = max(0.0, md)
         d = self.depths
         i = bisect.bisect_right(d, md) - 1
-        if i >= len(d) - 1:  # za koncem: pokračuj posledním směrem
+        if i >= len(d) - 1:  # beyond the end: continue in the last direction
             t = self._dirs[-1]
             p = self.points[-1]
             e = md - d[-1]
@@ -73,7 +70,7 @@ class Trajectory:
         return tuple(p0[k] + (p1[k] - p0[k]) * f for k in range(3))
 
     def path_between(self, d0, d1):
-        """Body trajektorie mezi hloubkami d0 a d1 (včetně zlomů v místech měření)."""
+        """Trajectory points between depths d0 and d1 (including breaks at survey stations)."""
         if d1 < d0:
             d0, d1 = d1, d0
         pts = [self.position_at(d0)]
@@ -85,7 +82,7 @@ class Trajectory:
 
 
 class DrillholeData:
-    """Jednotný interní datový model: collar, survey, intervaly geology/assay."""
+    """Unified internal data model: collar, survey, geology/assay intervals."""
 
     def __init__(self):
         self.collars = {}      # hid -> (x, y, z)
@@ -94,9 +91,9 @@ class DrillholeData:
         self.assays = []       # [(hid, from, to, value)]
         self.trajectories = {}
         self.warnings = []
-        self.lithologies = []  # pořadí prvního výskytu
+        self.lithologies = []  # order of first occurrence
 
-    # ---------- načtení z "řádků" (dict-like) -------------------------------
+    # ---------- loading from "rows" -------------------------------
     def load_collars(self, rows):
         bad = dup = 0
         for hid, x, y, z in rows:
@@ -110,9 +107,9 @@ class DrillholeData:
                 continue
             self.collars[hid] = (x, y, z)
         if bad:
-            self.warnings.append("Collar: %d řádků s prázdným HoleID nebo neplatnými souřadnicemi vynecháno" % bad)
+            self.warnings.append("Collar: %d rows with empty HoleID or invalid coordinates skipped" % bad)
         if dup:
-            self.warnings.append("Collar: %d duplicitních HoleID (použit první výskyt)" % dup)
+            self.warnings.append("Collar: %d duplicate HoleIDs (first occurrence used)" % dup)
 
     def load_survey(self, rows):
         bad = 0
@@ -125,7 +122,7 @@ class DrillholeData:
         for v in self.surveys.values():
             v.sort()
         if bad:
-            self.warnings.append("Survey: %d neplatných řádků vynecháno" % bad)
+            self.warnings.append("Survey: %d invalid rows skipped" % bad)
 
     def _load_intervals(self, rows, numeric, name):
         out, bad, reversed_ = [], 0, 0
@@ -152,9 +149,9 @@ class DrillholeData:
                 continue
             out.append((str(hid).strip(), f, t, val))
         if bad:
-            self.warnings.append("%s: %d neplatných intervalů (prázdné hodnoty, From = To) vynecháno" % (name, bad))
+            self.warnings.append("%s: %d invalid intervals (empty values, From = To) skipped" % (name, bad))
         if reversed_:
-            self.warnings.append("%s: %d intervalů mělo From > To (prohozeno)" % (name, reversed_))
+            self.warnings.append("%s: %d intervals had From > To (swapped)" % (name, reversed_))
         return out
 
     def load_geology(self, rows):
@@ -176,15 +173,15 @@ class DrillholeData:
                             ("Assay", [(i[0],) for i in self.assays])):
             missing = {i[0] for i in items} - known
             if missing:
-                self.warnings.append("%s: %d vrtů nemá záznam v Collar (např. %s)"
+                self.warnings.append("%s: %d holes have no Collar record (e.g. %s)"
                                      % (name, len(missing), sorted(missing)[0]))
         for hid, stations in self.surveys.items():
             ds = [s[0] for s in stations]
             if len(set(ds)) != len(ds):
-                self.warnings.append("Survey: vrt %s má duplicitní hloubky měření" % hid)
+                self.warnings.append("Survey: hole %s has duplicate measurement depths" % hid)
         no_survey = [h for h in self.collars if h not in self.surveys]
         if no_survey:
-            self.warnings.append("%d vrtů bez survey bude svislých (např. %s)" % (len(no_survey), no_survey[0]))
+            self.warnings.append("%d holes without survey will be vertical (e.g. %s)" % (len(no_survey), no_survey[0]))
 
     def max_depths(self):
         md = {h: 0.0 for h in self.collars}
@@ -213,9 +210,9 @@ class DrillholeData:
                 progress((i + 1) / max(1, n))
         return self.trajectories
 
-    # ---------- odvozené dotazy -------------------------------------------
+    # ---------- derived queries -------------------------------------------
     def interval_segments(self, intervals):
-        """[(hid,f,t,val)] -> [(p0, p1, val)] úseky trajektorie."""
+        """[(hid,f,t,val)] -> [(p0, p1, val)] trajectory segments."""
         segs = []
         for hid, f, t, val in intervals:
             tr = self.trajectories.get(hid)
@@ -227,7 +224,7 @@ class DrillholeData:
         return segs
 
     def lithology_lookup(self):
-        """hid -> (starts[], [(from,to,lith)]) pro rychlé hledání podle hloubky."""
+        """hid -> (starts[], [(from,to,lith)]) for fast lookup by depth."""
         by = {}
         for hid, f, t, lith in self.geology:
             by.setdefault(hid, []).append((f, t, lith))
@@ -246,9 +243,9 @@ class DrillholeData:
         return None
 
     def sample_geology(self, step, allowed=None):
-        """Body podél vrtů s litologií: [((x,y,z), lith)]."""
+        """Points along holes with lithology: [((x,y,z), lith)]."""
         if not step > 0:
-            raise ValueError("Krok vzorkování musí být kladný (zadáno %r)." % (step,))
+            raise ValueError("Sampling step must be positive (got %r)." % (step,))
         lk = self.lithology_lookup()
         out = []
         for hid, ent in lk.items():
@@ -258,7 +255,7 @@ class DrillholeData:
             for f, t, lith in ent[1]:
                 if allowed is not None and lith not in allowed:
                     continue
-                # počet vzorků je omezen, aby obří interval nevyčerpal paměť
+                # the number of samples is capped so a huge interval cannot exhaust memory
                 n = min(MAX_SAMPLES_PER_INTERVAL, max(1, int(math.ceil((t - f) / step))))
                 for k in range(n):
                     d = f + (k + 0.5) * (t - f) / n
@@ -266,7 +263,7 @@ class DrillholeData:
         return out
 
     def sample_assays(self, field_values=None):
-        """Středy assay intervalů: [((x,y,z), value)]."""
+        """Midpoints of assay intervals: [((x,y,z), value)]."""
         out = []
         for hid, f, t, v in (field_values if field_values is not None else self.assays):
             tr = self.trajectories.get(hid)

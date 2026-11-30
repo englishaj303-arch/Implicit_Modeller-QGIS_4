@@ -1,4 +1,4 @@
-"""Spouštění dlouhých výpočtů na pozadí přes QgsTask (QGIS zůstane použitelný)."""
+"""Runs long computations in the background via QgsTask (QGIS stays usable)."""
 import traceback
 
 from qgis.core import QgsTask
@@ -7,12 +7,12 @@ from ..core.util import Cancelled
 
 try:
     _CAN_CANCEL = QgsTask.Flag.CanCancel
-except AttributeError:  # starší enum styl
+except AttributeError:  # older enum style
     _CAN_CANCEL = QgsTask.CanCancel
 
 
 class FuncTask(QgsTask):
-    """func(progress(frac 0..1), cancelled()) -> výsledek; callbacky běží v hlavním vlákně."""
+    """func(progress(frac 0..1), cancelled()) -> result; callbacks run in the main thread."""
 
     def __init__(self, description, func, on_success, on_error, on_cancel=None):
         super().__init__(description, _CAN_CANCEL)
@@ -30,7 +30,7 @@ class FuncTask(QgsTask):
         try:
             self._result = self._func(self._progress, self.isCanceled)
             return True
-        except Exception as exc:  # noqa: BLE001 – chceme chytit i Cancelled
+        except Exception as exc:  # noqa: BLE001 - we want to catch Cancelled as well
             if isinstance(exc, Cancelled):
                 return False
             self._error = (exc, traceback.format_exc())
@@ -43,4 +43,4 @@ class FuncTask(QgsTask):
         elif result:
             self._ok(self._result)
         else:
-            self._err(*(self._error or (RuntimeError("Neznámá chyba"), "")))
+            self._err(*(self._error or (RuntimeError("Unknown error"), "")))

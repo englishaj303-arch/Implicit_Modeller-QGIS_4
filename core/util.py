@@ -1,4 +1,4 @@
-"""Drobné pomocné funkce: převody čísel, barvy, percentily."""
+"""Small helpers: number conversion, colours, percentiles."""
 import math
 
 PALETTE = [
@@ -11,12 +11,12 @@ _RAMP = [(68, 1, 84), (59, 82, 139), (33, 145, 140), (94, 201, 98), (253, 231, 3
 
 
 class Cancelled(Exception):
-    """Vyhazuje se z dlouhých výpočtů, když uživatel stiskl Cancel."""
+    """Raised from long computations when the user pressed Cancel."""
 
 
 def to_float(v):
-    """Bezpečný převod na float; None pro NULL / prázdné / nečíselné / NaN."""
-    if v is None or isinstance(v, bool):      # logická hodnota není souřadnice ani měření
+    """Safe conversion to float; None for NULL / empty / non-numeric / NaN."""
+    if v is None or isinstance(v, bool):      # a boolean is neither a coordinate nor a measurement
         return None
     try:
         f = float(v)
@@ -28,7 +28,7 @@ def to_float(v):
 
 
 def category_colors(categories):
-    """Stabilní přiřazení barev kategoriím (v pořadí, v jakém přišly)."""
+    """Stable assignment of colours to categories (in the order they arrived)."""
     return {c: PALETTE[i % len(PALETTE)] for i, c in enumerate(categories)}
 
 
@@ -43,7 +43,7 @@ def ramp_color(t):
 
 
 def percentile(sorted_vals, q):
-    """Lineární interpolace (stejně jako pandas/numpy default). q v <0,100>."""
+    """Linear interpolation (same as the pandas/numpy default). q in <0,100>."""
     n = len(sorted_vals)
     if n == 0:
         return float("nan")
@@ -56,7 +56,7 @@ def percentile(sorted_vals, q):
 
 
 def nice_ticks(vmin, vmax, target=6):
-    """Hezké hodnoty os pro grafy."""
+    """Nice axis values for charts."""
     if not (math.isfinite(vmin) and math.isfinite(vmax)) or vmax - vmin < 1e-300:
         return [vmin] if math.isfinite(vmin) else []
     raw = (vmax - vmin) / max(1, target)
@@ -68,7 +68,7 @@ def nice_ticks(vmin, vmax, target=6):
         if raw <= m * mag:
             step = m * mag
             break
-    if not step > 0 or (vmax - vmin) / step > 10000:   # ochrana proti nekonečné smyčce
+    if not step > 0 or (vmax - vmin) / step > 10000:   # guard against an infinite loop
         return [vmin, vmax]
     start = math.ceil(vmin / step - 1e-9) * step
     out = []

@@ -1,14 +1,14 @@
-"""Izoplocha f = 0 metodou marching tetrahedra (bez tabulek, jednoznačná, bez numpy)."""
+"""Isosurface f = 0 by marching tetrahedra (no lookup tables, unambiguous, no numpy)."""
 
-# vrcholy krychle (i,j,k offsety)
+# cube vertices (i, j, k offsets)
 _CORNERS = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
-# rozklad krychle na 6 čtyřstěnů kolem úhlopříčky 0-6
+# decomposition of a cube into 6 tetrahedra around the 0-6 diagonal
 _TETS = [(0, 5, 1, 6), (0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6)]
 
 
 def marching_tetrahedra(values, nx, ny, nz, origin, spacing):
-    """values: plochý seznam hodnot, index i + nx*(j + ny*k). Vnitřek = hodnota > 0.
-    Vrací (vertices, triangles)."""
+    """values: flat list of values, index i + nx*(j + ny*k). Inside = value > 0.
+    Returns (vertices, triangles)."""
     ox, oy, oz = origin
     sx, sy, sz = spacing
     verts, tris = [], []
@@ -24,7 +24,7 @@ def marching_tetrahedra(values, nx, ny, nz, origin, spacing):
             return v
         va, vb = values[a], values[b]
         d = va - vb
-        t = 0.5 if (d == 0 or d != d) else va / d  # ochrana proti NaN / dělení nulou
+        t = 0.5 if (d == 0 or d != d) else va / d  # guard against NaN / division by zero
         ia, ja, ka = a % nx, (a // nx) % ny, a // (nx * ny)
         ib, jb, kb = b % nx, (b // nx) % ny, b // (nx * ny)
         p = (ox + (ia + t * (ib - ia)) * sx,

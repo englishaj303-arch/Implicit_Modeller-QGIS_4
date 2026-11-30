@@ -1,4 +1,4 @@
-"""Export sítí do Wavefront OBJ."""
+"""Mesh export to Wavefront OBJ."""
 
 
 def write_obj(path, verts, tris, name="mesh"):

@@ -1,13 +1,13 @@
-"""Volitelné zrychlení přes NumPy (v QGIS je NumPy dodáváno, ale nikdy se nevyžaduje).
+"""Optional NumPy acceleration (NumPy ships with QGIS, but it is never required).
 
-Pravidlo: každá funkce má čistě pythonovou cestu. NumPy se použije jen když
-  * jde naimportovat, a
-  * není vypnuté uživatelem (set_enabled(False)), a
-  * numerická cesta nevyhodí výjimku (pak se výpočet zopakuje v čistém Pythonu).
+Rule: every function has a pure-Python path. NumPy is used only when
+  * it can be imported, and
+  * it has not been disabled by the user (set_enabled(False)), and
+  * the numeric path does not raise (otherwise the computation is repeated in pure Python).
 """
 try:
     import numpy as _np
-except Exception:  # noqa: BLE001 – chybějící i poškozený NumPy = použij čistý Python
+except Exception:  # noqa: BLE001 - missing or broken NumPy = use pure Python
     _np = None
 
 _enabled = True
@@ -24,17 +24,17 @@ def set_enabled(flag):
 
 
 def np_or_none():
-    """Modul numpy, pokud se má použít, jinak None."""
+    """The numpy module if it should be used, otherwise None."""
     return _np if (_np is not None and _enabled) else None
 
 
 def engine_name():
-    return "NumPy %s" % _np.__version__ if np_or_none() is not None else "čistý Python"
+    return "NumPy %s" % _np.__version__ if np_or_none() is not None else "pure Python"
 
 
 def note_fallback(where, exc):
-    """Zaznamená, že numerická cesta selhala a běží záloha (čte GUI pro log)."""
-    _log.append("%s: NumPy selhalo (%s) – použit čistý Python" % (where, exc))
+    """Records that the numeric path failed and the fallback ran (read by the GUI for the log)."""
+    _log.append("%s: NumPy failed (%s) - pure Python used" % (where, exc))
 
 
 def pop_notes():

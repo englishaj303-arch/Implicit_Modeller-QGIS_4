@@ -1,5 +1,5 @@
-"""Minimální čtečka ASCII DXF pro wireframy (3DFACE, POLYFACE/POLYGON MESH,
-LINE, 3D POLYLINE, LWPOLYLINE). Bez závislostí."""
+"""Minimal ASCII DXF reader for wireframes (3DFACE, POLYFACE/POLYGON MESH,
+LINE, 3D POLYLINE, LWPOLYLINE). No dependencies."""
 import os
 
 from .util import Cancelled
@@ -10,25 +10,24 @@ class DxfResult:
         self.vertices = []
         self.triangles = []
         self.polylines = []   # [[(x,y,z), ...]]
-        self.counts = {}
         self.warnings = []
 
 
-MAX_DXF_BYTES = 500 * 1024 * 1024   # ochrana paměti proti obřím / škodlivým souborům
+MAX_DXF_BYTES = 150 * 1024 * 1024   # memory guard: parsing needs roughly 10x the file size
 
 
 def _pairs(path):
     if os.path.getsize(path) > MAX_DXF_BYTES:
-        raise ValueError("DXF soubor je větší než %d MB – import byl odmítnut." % (MAX_DXF_BYTES // 1024 // 1024))
+        raise ValueError("The DXF file is larger than %d MB - import refused." % (MAX_DXF_BYTES // 1024 // 1024))
     with open(path, "rb") as fh:
         head = fh.read(22)
         if head.startswith(b"AutoCAD Binary DXF"):
-            raise ValueError("Binární DXF není podporováno – uložte soubor jako ASCII DXF.")
+            raise ValueError("Binary DXF is not supported - save the file as ASCII DXF.")
         data = head + fh.read()
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        text = data.decode("cp1250", errors="replace")   # starší CAD programy; nikdy nevyhodí výjimku
+        text = data.decode("cp1250", errors="replace")   # older CAD programs; never raises
     lines = text.splitlines()
     i, n = 0, len(lines)
     while i < n - 1:
@@ -37,11 +36,11 @@ def _pairs(path):
             yield int(code), lines[i + 1].strip()
             i += 2
         else:
-            i += 1          # prázdný / poškozený řádek na místě kódu: posun o 1, aby se páry znovu zarovnaly
+            i += 1          # empty / damaged line where a code is expected: advance by 1 so the pairs re-align
 
 
 def _entities(path):
-    """Vrací seznam entit; entita = list (code, value) začínající (0, TYP)."""
+    """Returns a list of entities; an entity is a list of (code, value) starting with (0, TYPE)."""
     section = None
     ents, cur = [], None
     expect_name = False
@@ -80,7 +79,7 @@ def _num(v):
 
 
 def _xyz(ent, base):
-    """Vrací bod z kódů base,base+10,base+20 (např. 10,20,30)."""
+    """Returns a point from codes base, base+10, base+20 (e.g. 10, 20, 30)."""
     out = [0.0, 0.0, 0.0]
     for code, val in ent:
         if code == base:
@@ -106,9 +105,6 @@ def read_dxf(path, progress=None, cancelled=None):
             index[key] = i
         return i
 
-    def count(name):
-        res.counts[name] = res.counts.get(name, 0) + 1
-
     i = 0
     n = len(ents)
     while i < n:
@@ -121,16 +117,14 @@ def read_dxf(path, progress=None, cancelled=None):
         if typ == "3DFACE":
             pts = [_xyz(e, 10), _xyz(e, 11), _xyz(e, 12)]
             has4 = any(code in (13, 23, 33) for code, _ in e)
-            pts.append(_xyz(e, 13) if has4 else pts[2])      # chybí-li 4. vrchol, je roven 3.
+            pts.append(_xyz(e, 13) if has4 else pts[2])      # if the 4th vertex is missing it equals the 3rd
             ids = [vid(p) for p in pts]
             if ids[0] != ids[1] and ids[1] != ids[2] and ids[0] != ids[2]:
                 res.triangles.append((ids[0], ids[1], ids[2]))
             if ids[3] != ids[2] and ids[3] != ids[0]:
                 res.triangles.append((ids[0], ids[2], ids[3]))
-            count("3DFACE")
         elif typ == "LINE":
             res.polylines.append([_xyz(e, 10), _xyz(e, 11)])
-            count("LINE")
         elif typ == "LWPOLYLINE":
             elev = 0.0
             xs, ys = [], []
@@ -143,7 +137,6 @@ def read_dxf(path, progress=None, cancelled=None):
                     ys.append(_num(val))
             if len(xs) >= 2:
                 res.polylines.append([(x, y, elev) for x, y in zip(xs, ys)])
-            count("LWPOLYLINE")
         elif typ == "POLYLINE":
             flags = 0
             m = nn = 0
@@ -176,10 +169,8 @@ def read_dxf(path, progress=None, cancelled=None):
                         face = [base[k] for k in face if 0 <= k < len(base)]
                         for a in range(1, len(face) - 1):
                             res.triangles.append((face[0], face[a], face[a + 1]))
-                count("POLYFACE")
             elif flags & 16 and m > 1 and nn > 1 and len(verts) < m * nn:
-                res.warnings.append("POLYMESH %dx%d má jen %d vrcholů – přeskočeno." % (m, nn, len(verts)))
-                count("POLYMESH_BAD")
+                res.warnings.append("POLYMESH %dx%d has only %d vertices - skipped." % (m, nn, len(verts)))
             elif flags & 16 and m > 1 and nn > 1:  # polygon mesh
                 ids = [vid(p) for _, p, _ in verts[:m * nn]]
                 mc, nc = bool(flags & 1), bool(flags & 32)
@@ -189,32 +180,18 @@ def read_dxf(path, progress=None, cancelled=None):
                         q = (ids[a * nn + b], ids[a2 * nn + b], ids[a2 * nn + b2], ids[a * nn + b2])
                         res.triangles.append((q[0], q[1], q[2]))
                         res.triangles.append((q[0], q[2], q[3]))
-                count("POLYMESH")
             else:
                 pts = [p for _, p, _ in verts]
                 if len(pts) >= 2:
                     if flags & 1:
                         pts.append(pts[0])
                     res.polylines.append(pts)
-                count("POLYLINE")
-            i = j  # přeskoč VERTEXy; SEQEND (nebo další entita) se zpracuje v dalším kroku
+            i = j  # skip the VERTEX entities; SEQEND (or the next entity) is handled in the next step
             continue
         i += 1
     unsupported = {e[0][1] for e in ents} - {"3DFACE", "LINE", "LWPOLYLINE", "POLYLINE", "VERTEX", "SEQEND"}
     if unsupported:
-        res.warnings.append("Nepodporované entity přeskočeny: " + ", ".join(sorted(unsupported)))
+        res.warnings.append("Unsupported entities skipped: " + ", ".join(sorted(unsupported)))
     if not res.triangles and not res.polylines:
-        res.warnings.append("V souboru nebyla nalezena žádná podporovaná geometrie (3DFACE, POLYFACE, POLYLINE, LINE).")
+        res.warnings.append("No supported geometry found in the file (3DFACE, POLYFACE, POLYLINE, LINE).")
     return res
-
-
-def write_simple_dxf(path, vertices, triangles):
-    """Zápis 3DFACE (používá se v testech a pro ukázková data)."""
-    out = ["0", "SECTION", "2", "ENTITIES"]
-    for a, b, c in triangles:
-        out += ["0", "3DFACE", "8", "0"]
-        for base, p in ((10, vertices[a]), (11, vertices[b]), (12, vertices[c]), (13, vertices[c])):
-            out += [str(base), repr(p[0]), str(base + 10), repr(p[1]), str(base + 20), repr(p[2])]
-    out += ["0", "ENDSEC", "0", "EOF"]
-    with open(path, "w", newline="\n", encoding="utf-8") as fh:
-        fh.write("\n".join(out) + "\n")

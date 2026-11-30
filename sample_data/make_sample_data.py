@@ -1,9 +1,9 @@
-"""Generátor syntetických ukázkových dat (topografie + vrty) pro vyzkoušení pluginu.
+"""Generator of synthetic sample data (topography + drillholes) for trying out the plugin.
 
-Spuštění:  python make_sample_data.py [výstupní_složka]
-Vznikne topo.csv, collar.csv, survey.csv, geology.csv, assay.csv.
-V QGIS je načtěte přes  Vrstva > Přidat vrstvu > Přidat vrstvu z odděleného textu
-(Geometry definition = "No geometry (attribute only table)", zapnuto "Detect field types").
+Usage:  python make_sample_data.py [output_folder]
+Creates topo.csv, collar.csv, survey.csv, geology.csv, assay.csv.
+Load them in QGIS via  Layer > Add Layer > Add Delimited Text Layer
+(Geometry definition = "No geometry (attribute only table)", "Detect field types" enabled).
 """
 import csv
 import math
@@ -11,7 +11,7 @@ import os
 import random
 import sys
 
-UNITS = ["ALLUV", "SAND", "SHALE", "BASALT", "GRANITE"]  # od nejmladší
+UNITS = ["ALLUV", "SAND", "SHALE", "BASALT", "GRANITE"]  # youngest first
 
 
 def topo_z(x, y):
@@ -19,7 +19,7 @@ def topo_z(x, y):
 
 
 def base_of(k, x, y):
-    """Spodní hranice jednotky k (k=0..3) jako hloubka pod topografií."""
+    """Lower boundary of unit k (k=0..3) as a depth below the topography."""
     depth = [8, 45, 95, 150][k]
     return depth + 6 * math.sin(x / 90.0 + k) + 5 * math.cos(y / 70.0 - k) + 0.04 * (x - 200) * (k + 1) / 4
 
@@ -32,7 +32,7 @@ def unit_at(x, y, depth):
 
 
 def main(out="."):
-    rnd = random.Random(7)  # noqa: S311 – syntetická data, nejde o kryptografii
+    rnd = random.Random(7)  # noqa: S311 - synthetic data, not cryptography
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "topo.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -80,7 +80,7 @@ def main(out="."):
             w = csv.writer(f)
             w.writerow(header)
             w.writerows(rows)
-    print("Hotovo:", os.path.abspath(out), "(%d vrtů)" % n)
+    print("Done:", os.path.abspath(out), "(%d holes)" % n)
 
 
 if __name__ == "__main__":

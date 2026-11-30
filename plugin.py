@@ -1,4 +1,4 @@
-"""Vstupní bod pluginu: akce v menu/panelu nástrojů a samostatné okno."""
+"""Plugin entry point: menu/toolbar action and the stand-alone window."""
 import contextlib
 import os
 
@@ -50,9 +50,9 @@ class ImplicitModellerPlugin:
             self.action.deleteLater()
             self.action = None
         if self.window is not None:
-            with contextlib.suppress(TypeError, RuntimeError):     # signál už může být odpojen
+            with contextlib.suppress(TypeError, RuntimeError):     # the signal may already be disconnected
                 self.window.visibilityChanged.disconnect(self._sync)
-            self.window.shutdown()               # zruší běžící úlohu a odpojí signály
+            self.window.shutdown()               # cancels the running task and disconnects signals
             self.window.close()
             self.window.deleteLater()
             self.window = None

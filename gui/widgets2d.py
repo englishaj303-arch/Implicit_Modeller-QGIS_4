@@ -1,4 +1,4 @@
-"""2D widgety kreslené přes QPainter: pohled na řez (2D View) a grafy (Charts)."""
+"""2D widgets drawn with QPainter: section view (2D View) and charts (Charts)."""
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from qgis.PyQt.QtWidgets import QWidget
@@ -29,19 +29,20 @@ class _Themed(QWidget):
 
 
 class SectionView(_Themed):
-    """Řez v souřadnicích (vzdálenost podél trasy, nadmořská výška), poměr 1:1."""
+    """Section in coordinates (distance along the trace, elevation), 1:1 aspect ratio."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.section = None
         self.profile = []      # [(u0,z0,u1,z1,rgb)]
+        self.blocks = []       # block-model rectangles [(u0,z0,u1,z1,rgb)] drawn behind the section
         self.scale = None
         self.off = [0.0, 0.0]
         self._last = None
         self.vexag = 1.0
 
-    def set_section(self, section, profile):
-        self.section, self.profile, self.scale = section, profile, None
+    def set_section(self, section, profile, blocks=None):
+        self.section, self.profile, self.blocks, self.scale = section, profile, blocks or [], None
         self.update()
 
     def clear(self):
@@ -70,7 +71,7 @@ class SectionView(_Themed):
         p.setPen(self.fg)
         if self.section is None or not self.section.samples:
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       "Zatím žádný řez.\nVytvořte řez v panelu Topography (Create Section).")
+                       "No section yet.\nCreate one in the Topography panel (Create Section).")
             p.end()
             return
         if self.scale is None:
@@ -83,12 +84,20 @@ class SectionView(_Themed):
         p.setBrush(QBrush(c))
         p.setPen(QPen(QColor(*s.color), 1.5))
         p.drawPolygon(QPolygonF(poly))
-        # topografie
+        # block model (behind topography and holes)
+        p.setPen(Qt.PenStyle.NoPen)
+        for u0, z0, u1, z1, rgb in self.blocks:
+            col = QColor(*rgb)
+            col.setAlpha(170)
+            p.setBrush(col)
+            a, b = self._pt(u0, z1), self._pt(u1, z0)
+            p.drawRect(QRectF(a.x(), a.y(), b.x() - a.x(), b.y() - a.y()))
+        # topography
         p.setPen(QPen(self.fg, 2))
         pts = [self._pt(u, zt) for u, _, _, zt in s.samples]
         for a, b in zip(pts, pts[1:]):
             p.drawLine(a, b)
-        # vrty
+        # drillholes
         for u0, z0, u1, z1, rgb in self.profile:
             pen = QPen(QColor(*rgb), 4)
             pen.setCapStyle(Qt.PenCapStyle.FlatCap)
@@ -96,7 +105,7 @@ class SectionView(_Themed):
             p.drawLine(self._pt(u0, z0), self._pt(u1, z1))
         self._axes(p)
         p.setPen(self.fg)
-        p.drawText(QPointF(10, 16), "%s  ·  délka %s m  ·  dno %s m n. m."
+        p.drawText(QPointF(10, 16), "%s  ·  length %s m  ·  bottom %s m a.s.l."
                    % (s.name, fmt_num(s.length), fmt_num(s.zbottom)))
         p.end()
 
@@ -128,7 +137,7 @@ class SectionView(_Themed):
         pos = e.position() if hasattr(e, "position") else QPointF(e.pos())
         self.off[0] = pos.x() - (pos.x() - self.off[0]) * f
         self.off[1] = pos.y() - (pos.y() - self.off[1]) * f
-        self.scale = min(1e7, max(1e-7, self.scale * f))     # meze proti přetečení/podtečení
+        self.scale = min(1e7, max(1e-7, self.scale * f))     # limits against overflow/underflow
         self.update()
 
     def mousePressEvent(self, e):
@@ -156,7 +165,7 @@ class SectionView(_Themed):
 
 
 class ChartCanvas(_Themed):
-    """Histogram a bodový graf s trendovou čárou."""
+    """Histogram and scatter plot with a trend line."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -178,7 +187,7 @@ class ChartCanvas(_Themed):
         p.setPen(self.fg)
         if self.mode is None:
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       "Zvolte tabulku a pole v sekci Charts a vytvořte graf.")
+                       "Choose a table and fields in the Charts section to create a chart.")
             p.end()
             return
         L, R, T, B = 64, 16, 30, 46
@@ -241,7 +250,7 @@ class ChartCanvas(_Themed):
         else:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(228, 26, 28, 130))
-            stride = max(1, len(xs) // 20000)      # kreslení max. ~20 000 bodů (výkon)
+            stride = max(1, len(xs) // 20000)      # draw at most ~20,000 points (performance)
             for x, y in zip(xs[::stride], ys[::stride]):
                 p.drawEllipse(QPointF(X(x), Y(y)), 2.6, 2.6)
             if fit:

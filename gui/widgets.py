@@ -1,11 +1,11 @@
-"""Opakovaně používané widgety: výběr barvy, výběr vrstvy a pole."""
+"""Reusable widgets: colour button, layer and field selectors."""
 import contextlib
 import re
 
 from qgis.core import QgsPointCloudLayer, QgsProject, QgsRasterLayer, QgsVectorLayer
-from qgis.PyQt.QtCore import pyqtSignal
+from qgis.gui import QgsColorButton
 from qgis.PyQt.QtGui import QColor
-from qgis.PyQt.QtWidgets import QColorDialog, QComboBox, QPushButton
+from qgis.PyQt.QtWidgets import QComboBox
 
 GEOM_X, GEOM_Y, GEOM_Z = "<geometry X>", "<geometry Y>", "<geometry Z>"
 
@@ -47,38 +47,22 @@ def guess_field(names, role):
     return None
 
 
-class ColorButton(QPushButton):
-    colorChanged = pyqtSignal(QColor)
+class ColorButton(QgsColorButton):
+    """Native QGIS colour button (opens the standard "Select Color" dialog with a drop-down menu)."""
 
     def __init__(self, color=(0, 0, 255), parent=None):
         super().__init__(parent)
-        self._color = QColor(*color)
+        self.setAllowOpacity(False)
+        self.setColorDialogTitle("Select Color")
         self.setMinimumHeight(22)
-        self.clicked.connect(self._choose)
-        self._paint()
-
-    def color(self):
-        return QColor(self._color)
+        self.setColor(QColor(*color))
 
     def rgb(self):
-        return (self._color.red(), self._color.green(), self._color.blue())
+        c = self.color()
+        return (c.red(), c.green(), c.blue())
 
     def set_color(self, color):
-        self._color = QColor(color)
-        self._paint()
-        self.colorChanged.emit(self._color)
-
-    def _choose(self, _=False):
-        c = QColorDialog.getColor(self._color, self, "Vyberte barvu")
-        if c.isValid():
-            self.set_color(c)
-
-    def _paint(self):
-        c = self._color
-        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-        self.setStyleSheet("QPushButton { background-color: %s; color: %s; border: 1px solid #666; }"
-                           % (c.name(), "#000" if lum > 140 else "#fff"))
-        self.setText(c.name())
+        self.setColor(QColor(color))
 
 
 _SUFFIX = {"raster": "   [raster / DEM]", "pointcloud": "   [point cloud]"}
@@ -95,10 +79,10 @@ def layer_kind(layer):
 
 
 class LayerCombo(QComboBox):
-    """Seznam vrstev z projektu QGIS podle druhu: vector (včetně tabulek bez geometrie), raster, pointcloud.
+    """List of layers from the QGIS project by kind: vector (including tables without geometry), raster, pointcloud.
 
-    Když žádná vhodná vrstva není, rozbalovací nabídka ukáže vysvětlující řádek (prázdný combobox
-    by se nerozbalil vůbec)."""
+    When there is no suitable layer, the drop-down shows an explanatory row (an empty combo box
+    would not open at all)."""
 
     def __init__(self, allow_none=False, prefer=None, kinds=("vector",), parent=None):
         super().__init__(parent)
@@ -110,18 +94,18 @@ class LayerCombo(QComboBox):
         prj = QgsProject.instance()
         prj.layersAdded.connect(self.refresh)
         prj.layersRemoved.connect(self.refresh)
-        self.refresh(emit=False)       # při konstrukci ještě nikdo neposlouchá
+        self.refresh(emit=False)       # nobody is listening yet during construction
 
     def disconnect_project(self):
         prj = QgsProject.instance()
         for sig in (prj.layersAdded, prj.layersRemoved):
-            with contextlib.suppress(TypeError, RuntimeError):     # už odpojeno / zničený objekt
+            with contextlib.suppress(TypeError, RuntimeError):     # already disconnected / destroyed object
                 sig.disconnect(self.refresh)
 
     def refresh(self, *_, emit=True):
         try:
             cur = self.currentData()
-        except RuntimeError:            # C++ objekt už byl zničen (po unload pluginu)
+        except RuntimeError:            # the C++ object has already been destroyed (after the plugin was unloaded)
             self.disconnect_project()
             return
         self.blockSignals(True)
@@ -135,8 +119,8 @@ class LayerCombo(QComboBox):
                 self.addItem(lyr.name() + _SUFFIX.get(kind, ""), lid)
                 found += 1
         if not found:
-            wanted = {"vector": "tabulku", "raster": "DEM", "pointcloud": "point cloud"}
-            self.addItem("— v projektu není žádná vhodná vrstva (%s) —" % " / ".join(wanted[k] for k in self.kinds), None)
+            wanted = {"vector": "table", "raster": "DEM", "pointcloud": "point cloud"}
+            self.addItem("- no suitable layer in the project (%s) -" % " / ".join(wanted[k] for k in self.kinds), None)
         idx = self.findData(cur) if cur is not None else -1
         if idx < 0 and self.prefer:
             for kw in self.prefer:
@@ -174,7 +158,7 @@ class LayerCombo(QComboBox):
 
 
 class FieldCombo(QComboBox):
-    """Pole vybrané vektorové vrstvy; automaticky tipuje podle názvu (role) a značí typ (123/abc)."""
+    """Field of the selected vector layer; guesses automatically by name (role) and marks the type (123/abc)."""
 
     def __init__(self, layer_combo, role, geometry=False, numeric_only=False, parent=None):
         super().__init__(parent)
@@ -189,7 +173,7 @@ class FieldCombo(QComboBox):
         self.clear()
         lyr = self.layer_combo.layer()
         if not isinstance(lyr, QgsVectorLayer):
-            self.addItem("— nepoužívá se —" if lyr is not None else "— nejdřív vyberte vrstvu —", None)
+            self.addItem("- not used -" if lyr is not None else "- select a layer first -", None)
             return
         names = []
         for f in lyr.fields():
@@ -201,7 +185,7 @@ class FieldCombo(QComboBox):
             token = {"x": GEOM_X, "y": GEOM_Y, "z": GEOM_Z}[self.role]
             self.addItem(token, token)
         if not self.count():
-            self.addItem("— vrstva nemá vhodná pole —", None)
+            self.addItem("- the layer has no suitable fields -", None)
             return
         pick = keep if keep in names else guess_field(names, self.role)
         if pick:

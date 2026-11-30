@@ -1,13 +1,13 @@
-"""Základní statistiky, histogram a lineární regrese (bez numpy/pandas)."""
+"""Basic statistics, histogram and linear regression (no numpy/pandas)."""
 import math
 from .util import percentile
 
 
 def apply_top_cut(values, top_cut, mode="cap"):
-    """Top cut: 'cap' = hodnoty nad limitem se nahradí limitem (běžné v těžebním
-    průmyslu); 'exclude' = hodnoty nad limitem se vyřadí."""
+    """Top cut: 'cap' = values above the limit are replaced by the limit (common in the
+    mining industry); 'exclude' = values above the limit are dropped."""
     if mode not in ("cap", "exclude"):
-        raise ValueError("Neznámý režim Top Cut: %r (povoleno 'cap' nebo 'exclude')" % (mode,))
+        raise ValueError("Unknown Top Cut mode: %r (allowed: 'cap' or 'exclude')" % (mode,))
     if top_cut is None:
         return list(values)
     if mode == "exclude":
@@ -16,7 +16,7 @@ def apply_top_cut(values, top_cut, mode="cap"):
 
 
 def describe(values, top_cut=None, mode="cap"):
-    """Vrací slovník count/mean/std/min/25%/50%/75%/max (std s ddof=1 jako pandas)."""
+    """Returns a dict count/mean/std/min/25%/50%/75%/max (std with ddof=1 like pandas)."""
     vals = sorted(apply_top_cut(values, top_cut, mode))
     n = len(vals)
     if n == 0:
@@ -31,7 +31,7 @@ def describe(values, top_cut=None, mode="cap"):
 
 
 def histogram(values, bins=20, top_cut=None, vmin=None, mode="cap"):
-    """Vrací (hrany[bins+1], počty[bins]). vmin = spodní mez (hodnoty pod ní se vyřadí)."""
+    """Returns (edges[bins+1], counts[bins]). vmin = lower bound (values below it are dropped)."""
     vals = apply_top_cut(values, top_cut, mode)
     if vmin is not None:
         vals = [v for v in vals if v >= vmin]
@@ -52,7 +52,7 @@ def histogram(values, bins=20, top_cut=None, vmin=None, mode="cap"):
 
 
 def linear_fit(xs, ys):
-    """Metoda nejmenších čtverců: (sklon, úsek, R²) nebo None."""
+    """Least squares: (slope, intercept, R^2) or None."""
     n = len(xs)
     if n < 2:
         return None

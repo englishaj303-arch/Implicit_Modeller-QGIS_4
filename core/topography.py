@@ -1,4 +1,4 @@
-"""Topografický povrch z bodů X/Y/Z (IDW na pravidelné mřížce, čistý Python)."""
+"""Topographic surface from X/Y/Z points (IDW on a regular grid, pure Python)."""
 import math
 
 from .util import Cancelled
@@ -12,13 +12,13 @@ class Topography:
     @classmethod
     def from_points(cls, points, max_cells=80, k=10, power=2.0, progress=None, cancelled=None):
         if len(points) < 3:
-            raise ValueError("Pro topografii je potřeba alespoň 3 platné body (X, Y, Z).")
+            raise ValueError("At least 3 valid points (X, Y, Z) are needed for the topography.")
         xs = [p[0] for p in points]
         ys = [p[1] for p in points]
         xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
         w, h = xmax - xmin, ymax - ymin
         if w <= 0 or h <= 0:
-            raise ValueError("Body topografie leží na jedné přímce – nelze vytvořit povrch.")
+            raise ValueError("The topography points lie on one line - a surface cannot be created.")
         if w >= h:
             nx = max_cells
             ny = max(2, int(round(max_cells * h / w)))
@@ -27,8 +27,8 @@ class Topography:
             nx = max(2, int(round(max_cells * w / h)))
         dx, dy = w / (nx - 1), h / (ny - 1)
         if dx <= 0 or dy <= 0:
-            raise ValueError("Rozsah topografie je příliš malý pro vytvoření mřížky.")
-        # prostorový index
+            raise ValueError("The topography extent is too small to create a grid.")
+        # spatial index
         cs = math.sqrt(w * h / max(1, len(points))) * 2.0 or max(w, h) / 10.0
         buckets = {}
         for p in points:
@@ -59,7 +59,7 @@ class Topography:
             if len(cand) >= k or len(cand) >= total or r > 200:
                 break
             r += 1
-        if len(cand) < min(k, total):          # řídká data: záloha = prohledat všechny body
+        if len(cand) < min(k, total):          # sparse data: fallback = search all points
             cand = points
         d2 = sorted(((p[0] - x) ** 2 + (p[1] - y) ** 2, p[2]) for p in cand)[:k]
         if d2[0][0] < 1e-12:
@@ -88,29 +88,34 @@ class Topography:
         return (self.xmin, self.xmin + self.dx * (self.nx - 1),
                 self.ymin, self.ymin + self.dy * (self.ny - 1), min(self.z), max(self.z))
 
-    def to_mesh(self):
-        verts = []
-        for j in range(self.ny):
-            for i in range(self.nx):
-                verts.append((self.xmin + i * self.dx, self.ymin + j * self.dy, self.z[j * self.nx + i]))
+    def to_mesh(self, step=1):
+        """Triangle mesh; step > 1 takes every step-th node (coarse LOD used while rotating)."""
+        ix = list(range(0, self.nx, step))
+        jy = list(range(0, self.ny, step))
+        if ix[-1] != self.nx - 1:
+            ix.append(self.nx - 1)
+        if jy[-1] != self.ny - 1:
+            jy.append(self.ny - 1)
+        verts = [(self.xmin + i * self.dx, self.ymin + j * self.dy, self.z[j * self.nx + i]) for j in jy for i in ix]
+        w = len(ix)
         tris = []
-        for j in range(self.ny - 1):
-            for i in range(self.nx - 1):
-                a = j * self.nx + i
-                b, c, d = a + 1, a + self.nx, a + self.nx + 1
+        for r in range(len(jy) - 1):
+            for c in range(w - 1):
+                a = r * w + c
+                b, e, d = a + 1, a + w, a + w + 1
                 tris.append((a, b, d))
-                tris.append((a, d, c))
+                tris.append((a, d, e))
         return verts, tris
 
 
 def _grid_from_values(cls, xmin, ymin, dx, dy, nx, ny, z):
-    """Topografie z hotové mřížky (DEM). NaN = bez dat; chybějící buňky se vyplní průměrem sousedů."""
+    """Topography from a ready-made grid (DEM). NaN = no data; missing cells are filled with the neighbour average."""
     if nx < 2 or ny < 2 or len(z) != nx * ny:
-        raise ValueError("Neplatná velikost mřížky DEM.")
-    z = [v if math.isfinite(v) else float("nan") for v in z]      # inf se bere jako chybějící hodnota
+        raise ValueError("Invalid DEM grid size.")
+    z = [v if math.isfinite(v) else float("nan") for v in z]      # inf is treated as a missing value
     valid = sum(1 for v in z if v == v)
     if valid < 4 or valid < 0.2 * len(z):
-        raise ValueError("DEM obsahuje příliš málo platných hodnot (%d z %d buněk)." % (valid, len(z)))
+        raise ValueError("The DEM contains too few valid values (%d of %d cells)." % (valid, len(z)))
     for _ in range(max(nx, ny)):
         fill = {}
         for i, v in enumerate(z):

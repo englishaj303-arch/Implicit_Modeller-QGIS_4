@@ -1,1 +1,1 @@
-"""Výpočetní jádro pluginu – čistý Python, žádné externí závislosti, žádné Qt."""
+"""Computational core of the plugin: pure Python, no external dependencies, no Qt."""
