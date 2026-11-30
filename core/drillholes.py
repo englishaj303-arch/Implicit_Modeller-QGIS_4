@@ -1,0 +1,283 @@
+"""Datový model vrtů, validace a downhole survey (metoda minimální křivosti)."""
+import bisect
+import math
+
+from .util import Cancelled, to_float
+
+
+MAX_SAMPLES_PER_INTERVAL = 500
+
+
+class Trajectory:
+    """Prostorová trajektorie jednoho vrtu.
+
+    stations: [(depth, dip, azimuth)] seřazené podle hloubky.
+    dip: ve stupních; dip_negative_down=True -> -90 = svisle dolů (konvence
+         Leapfrog/Surpac), False -> +90 = svisle dolů.
+    azimuth: stupně od severu po směru hodinových ručiček.
+    """
+
+    def __init__(self, x, y, z, stations, total_depth=0.0, dip_negative_down=True):
+        self.collar = (x, y, z)
+        self.warnings = []
+        st = []
+        for s in sorted(stations):          # duplicitní hloubky měření se slučují (platí první)
+            if st and abs(s[0] - st[-1][0]) < 1e-9:
+                continue
+            st.append(s)
+        if not st:
+            st = [(0.0, -90.0 if dip_negative_down else 90.0, 0.0)]
+            self.warnings.append("bez měření survey – vrt považován za svislý")
+        if st[0][0] > 0:
+            st.insert(0, (0.0, st[0][1], st[0][2]))
+        last = st[-1][0]
+        total_depth = max(total_depth, last)
+        if total_depth > last:
+            st.append((total_depth, st[-1][1], st[-1][2]))
+        elif len(st) == 1:
+            st.append((last + 1.0, st[0][1], st[0][2]))
+        self.total_depth = st[-1][0]
+        self._dirs = [self._direction(d, a, dip_negative_down) for _, d, a in st]
+        self.depths = [s[0] for s in st]
+        self.points = [(x, y, z)]
+        for i in range(1, len(st)):
+            self.points.append(self._advance(self.points[-1], self._dirs[i - 1],
+                                             self._dirs[i], self.depths[i] - self.depths[i - 1]))
+
+    @staticmethod
+    def _direction(dip, az, neg_down):
+        d = math.radians(dip if neg_down else -dip)  # znaménko: záporné = dolů
+        a = math.radians(az)
+        return (math.sin(a) * math.cos(d), math.cos(a) * math.cos(d), math.sin(d))
+
+    @staticmethod
+    def _advance(p, t1, t2, dmd):
+        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(t1, t2))))
+        beta = math.acos(dot)
+        rf = 1.0 if beta < 1e-9 else math.tan(beta / 2.0) / (beta / 2.0)
+        h = dmd / 2.0 * rf
+        return tuple(p[k] + h * (t1[k] + t2[k]) for k in range(3))
+
+    def position_at(self, md):
+        md = max(0.0, md)
+        d = self.depths
+        i = bisect.bisect_right(d, md) - 1
+        if i >= len(d) - 1:  # za koncem: pokračuj posledním směrem
+            t = self._dirs[-1]
+            p = self.points[-1]
+            e = md - d[-1]
+            return (p[0] + t[0] * e, p[1] + t[1] * e, p[2] + t[2] * e)
+        span = d[i + 1] - d[i]
+        f = (md - d[i]) / span if span > 0 else 0.0
+        p0, p1 = self.points[i], self.points[i + 1]
+        return tuple(p0[k] + (p1[k] - p0[k]) * f for k in range(3))
+
+    def path_between(self, d0, d1):
+        """Body trajektorie mezi hloubkami d0 a d1 (včetně zlomů v místech měření)."""
+        if d1 < d0:
+            d0, d1 = d1, d0
+        pts = [self.position_at(d0)]
+        for dd in self.depths:
+            if d0 < dd < d1:
+                pts.append(self.position_at(dd))
+        pts.append(self.position_at(d1))
+        return pts
+
+
+class DrillholeData:
+    """Jednotný interní datový model: collar, survey, intervaly geology/assay."""
+
+    def __init__(self):
+        self.collars = {}      # hid -> (x, y, z)
+        self.surveys = {}      # hid -> [(depth, dip, az)]
+        self.geology = []      # [(hid, from, to, label)]
+        self.assays = []       # [(hid, from, to, value)]
+        self.trajectories = {}
+        self.warnings = []
+        self.lithologies = []  # pořadí prvního výskytu
+
+    # ---------- načtení z "řádků" (dict-like) -------------------------------
+    def load_collars(self, rows):
+        bad = dup = 0
+        for hid, x, y, z in rows:
+            x, y, z = to_float(x), to_float(y), to_float(z)
+            if hid is None or str(hid).strip() == "" or None in (x, y, z):
+                bad += 1
+                continue
+            hid = str(hid).strip()
+            if hid in self.collars:
+                dup += 1
+                continue
+            self.collars[hid] = (x, y, z)
+        if bad:
+            self.warnings.append("Collar: %d řádků s prázdným HoleID nebo neplatnými souřadnicemi vynecháno" % bad)
+        if dup:
+            self.warnings.append("Collar: %d duplicitních HoleID (použit první výskyt)" % dup)
+
+    def load_survey(self, rows):
+        bad = 0
+        for hid, depth, dip, az in rows:
+            depth, dip, az = to_float(depth), to_float(dip), to_float(az)
+            if hid is None or str(hid).strip() == "" or None in (depth, dip, az) or depth < 0:
+                bad += 1
+                continue
+            self.surveys.setdefault(str(hid).strip(), []).append((depth, dip, az))
+        for v in self.surveys.values():
+            v.sort()
+        if bad:
+            self.warnings.append("Survey: %d neplatných řádků vynecháno" % bad)
+
+    def _load_intervals(self, rows, numeric, name):
+        out, bad, reversed_ = [], 0, 0
+        for hid, f, t, val in rows:
+            f, t = to_float(f), to_float(t)
+            if hid is None or f is None or t is None:
+                bad += 1
+                continue
+            if numeric:
+                val = to_float(val)
+                if val is None:
+                    bad += 1
+                    continue
+            else:
+                if val is None or str(val).strip() in ("", "NULL"):
+                    bad += 1
+                    continue
+                val = str(val).strip()
+            if f > t:
+                reversed_ += 1
+                f, t = t, f
+            if t - f <= 0:
+                bad += 1
+                continue
+            out.append((str(hid).strip(), f, t, val))
+        if bad:
+            self.warnings.append("%s: %d neplatných intervalů (prázdné hodnoty, From = To) vynecháno" % (name, bad))
+        if reversed_:
+            self.warnings.append("%s: %d intervalů mělo From > To (prohozeno)" % (name, reversed_))
+        return out
+
+    def load_geology(self, rows):
+        self.geology = self._load_intervals(rows, False, "Geology")
+        seen = []
+        for _, _, _, lith in self.geology:
+            if lith not in seen:
+                seen.append(lith)
+        self.lithologies = seen
+
+    def load_assays(self, rows):
+        self.assays = self._load_intervals(rows, True, "Assay")
+
+    # ---------- validace a desurvey ---------------------------------------
+    def validate(self):
+        known = set(self.collars)
+        for name, items in (("Survey", [(h,) for h in self.surveys]),
+                            ("Geology", [(i[0],) for i in self.geology]),
+                            ("Assay", [(i[0],) for i in self.assays])):
+            missing = {i[0] for i in items} - known
+            if missing:
+                self.warnings.append("%s: %d vrtů nemá záznam v Collar (např. %s)"
+                                     % (name, len(missing), sorted(missing)[0]))
+        for hid, stations in self.surveys.items():
+            ds = [s[0] for s in stations]
+            if len(set(ds)) != len(ds):
+                self.warnings.append("Survey: vrt %s má duplicitní hloubky měření" % hid)
+        no_survey = [h for h in self.collars if h not in self.surveys]
+        if no_survey:
+            self.warnings.append("%d vrtů bez survey bude svislých (např. %s)" % (len(no_survey), no_survey[0]))
+
+    def max_depths(self):
+        md = {h: 0.0 for h in self.collars}
+        for h, st in self.surveys.items():
+            if h in md and st:
+                md[h] = max(md[h], st[-1][0])
+        for h, _, t, _ in self.geology:
+            if h in md:
+                md[h] = max(md[h], t)
+        for h, _, t, _ in self.assays:
+            if h in md:
+                md[h] = max(md[h], t)
+        return md
+
+    def desurvey(self, dip_negative_down=True, progress=None, cancelled=None):
+        self.validate()
+        md = self.max_depths()
+        self.trajectories = {}
+        n = len(self.collars)
+        for i, (hid, (x, y, z)) in enumerate(self.collars.items()):
+            if cancelled and cancelled():
+                raise Cancelled()
+            tr = Trajectory(x, y, z, self.surveys.get(hid, []), md.get(hid, 0.0) or 1.0, dip_negative_down)
+            self.trajectories[hid] = tr
+            if progress:
+                progress((i + 1) / max(1, n))
+        return self.trajectories
+
+    # ---------- odvozené dotazy -------------------------------------------
+    def interval_segments(self, intervals):
+        """[(hid,f,t,val)] -> [(p0, p1, val)] úseky trajektorie."""
+        segs = []
+        for hid, f, t, val in intervals:
+            tr = self.trajectories.get(hid)
+            if tr is None:
+                continue
+            pts = tr.path_between(f, t)
+            for a, b in zip(pts, pts[1:]):
+                segs.append((a, b, val))
+        return segs
+
+    def lithology_lookup(self):
+        """hid -> (starts[], [(from,to,lith)]) pro rychlé hledání podle hloubky."""
+        by = {}
+        for hid, f, t, lith in self.geology:
+            by.setdefault(hid, []).append((f, t, lith))
+        out = {}
+        for hid, lst in by.items():
+            lst.sort()
+            out[hid] = ([x[0] for x in lst], lst)
+        return out
+
+    @staticmethod
+    def lookup_at(lookup_entry, depth):
+        starts, lst = lookup_entry
+        i = bisect.bisect_right(starts, depth) - 1
+        if i >= 0 and lst[i][0] <= depth < lst[i][1]:
+            return lst[i][2]
+        return None
+
+    def sample_geology(self, step, allowed=None):
+        """Body podél vrtů s litologií: [((x,y,z), lith)]."""
+        if not step > 0:
+            raise ValueError("Krok vzorkování musí být kladný (zadáno %r)." % (step,))
+        lk = self.lithology_lookup()
+        out = []
+        for hid, ent in lk.items():
+            tr = self.trajectories.get(hid)
+            if tr is None:
+                continue
+            for f, t, lith in ent[1]:
+                if allowed is not None and lith not in allowed:
+                    continue
+                # počet vzorků je omezen, aby obří interval nevyčerpal paměť
+                n = min(MAX_SAMPLES_PER_INTERVAL, max(1, int(math.ceil((t - f) / step))))
+                for k in range(n):
+                    d = f + (k + 0.5) * (t - f) / n
+                    out.append((tr.position_at(d), lith))
+        return out
+
+    def sample_assays(self, field_values=None):
+        """Středy assay intervalů: [((x,y,z), value)]."""
+        out = []
+        for hid, f, t, v in (field_values if field_values is not None else self.assays):
+            tr = self.trajectories.get(hid)
+            if tr is not None:
+                out.append((tr.position_at((f + t) / 2.0), v))
+        return out
+
+    def bounds(self):
+        pts = [p for tr in self.trajectories.values() for p in tr.points]
+        if not pts:
+            return None
+        return (min(p[0] for p in pts), max(p[0] for p in pts),
+                min(p[1] for p in pts), max(p[1] for p in pts),
+                min(p[2] for p in pts), max(p[2] for p in pts))

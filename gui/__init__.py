@@ -1,0 +1,1 @@
+"""Grafické rozhraní pluginu (Qt)."""

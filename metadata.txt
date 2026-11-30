@@ -1,0 +1,18 @@
+[general]
+name=Implicit Modeller
+qgisMinimumVersion=4.0
+qgisMaximumVersion=4.99
+description=Geological boreholes, cross-sections, implicit 3D modelling and basic statistics (plugin appearance is based on never published Implicit Modeller by Mining Geologist).
+about=Reconstruction of the plugin based on the video demonstration. Topography, digitised cross-sections, 3D visualisation of boreholes, import of DXF wireframes, automatic implicit geological modelling (RBF), grade shells and basic graphs. Uses only Python and Qt as supplied with QGIS.
+version=0.2.1
+author=Jan Hlinský
+email=englishaj303@gmail.com
+category=Plugins
+tracker=
+repository=
+tags=geology,mining,drillholes,3d,modelling,sections
+homepage=
+category=Plugins
+icon=icon.svg
+experimental=True
+deprecated=False
