@@ -11,6 +11,7 @@ from qgis.PyQt.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QImage, QLinearGradient, QPainter, QPen, QPolygonF
 from qgis.PyQt.QtWidgets import QWidget
 
+from ..core.i18n import tr, tr_msg
 from ..core.util import fmt_num, ramp_color
 
 FOV = math.radians(40.0)
@@ -87,6 +88,7 @@ class Viewer3D(QWidget):
         self.legend = None
         self.labels = []               # [((x,y,z), text)]
         self.dark = False
+        self.fast_max_tris = 12000      # triangles drawn while rotating (set from the Settings tab)
         self.bg = QColor(225, 240, 248)
         self.yaw = math.radians(-60)
         self.pitch = math.radians(25)
@@ -223,7 +225,7 @@ class Viewer3D(QWidget):
         B = self._basis()
         items = []
         fwd = B.fwd
-        max_tris = 12000 if fast else 10 ** 9
+        max_tris = self.fast_max_tris if fast else 10 ** 9
         total_tris = sum(len(o.mesh(fast)[1]) for o in self.objects if o.visible)
         stride = max(1, int(math.ceil(total_tris / max_tris))) if total_tris > max_tris else 1
         # when triangles are skipped (stride > 1) the kept ones are outlined with a thick pen of the same colour,
@@ -391,8 +393,8 @@ class Viewer3D(QWidget):
         p.setPen(QColor(255, 255, 255) if self.dark else QColor(0, 0, 0))
         p.setFont(QFont("Sans", 9))
         p.drawText(QPointF(10, self.height() - 10),
-                   "Section: left click = add point (Shift = no snapping) · "
-                   "right click / Enter = finish · Esc = cancel")
+                   tr("Section: left click = add point (Shift = no snapping) · "
+                      "right click / Enter = finish · Esc = cancel"))
         if not self._digit:
             return
         P = self._project(self._digit, B)
@@ -459,11 +461,11 @@ class Viewer3D(QWidget):
                 snap = not bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
                 pt = self.pick(pos.x(), pos.y(), snap)
                 if pt is None:
-                    self.statusMessage.emit("The section cannot be placed at the clicked location.")
+                    self.statusMessage.emit(tr_msg("The section cannot be placed at the clicked location."))
                 else:
                     self._digit.append(pt[:3])
-                    self.statusMessage.emit("Point %d: %.2f, %.2f, %.2f%s" % (
-                        len(self._digit), pt[0], pt[1], pt[2], " (snapped)" if pt[3] else ""))
+                    self.statusMessage.emit(tr_msg("Point %d: %.2f, %.2f, %.2f%s" % (
+                        len(self._digit), pt[0], pt[1], pt[2], tr(" (snapped)") if pt[3] else "")))
                     self.update()
             elif btn == Qt.MouseButton.RightButton:
                 self.finish_digitizing()

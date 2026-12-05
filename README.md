@@ -17,7 +17,7 @@ error, the computation runs in pure Python.
 `sample_data/` contains synthetic data (36 holes, 5 units, topography). Load the CSV files via
 *Add Delimited Text Layer* > **No geometry (attribute only table)** + enable **Detect field types**
 (coordinates must be numeric). Name the layers `Topo`, `Collar`, `Survey`, `Geology`, `Assay` - the fields are
-mapped automatically. New data: `python sample_data/make_sample_data.py`.
+mapped automatically. New data (development folder): `python tools/make_sample_data.py`.
 
 ## Workflow
 1. **Topography**: choose a **DEM (raster)**, a **point cloud (LAS/LAZ)** or a point table (X/Y/Z fields or geometry)
@@ -91,7 +91,7 @@ Large grids and many samples take longer in pure Python; the heavy steps run in 
 ## Optional NumPy acceleration
 `core/accel.py`: the RBF solver (`np.linalg.solve`) and the field evaluation on the grid are vectorised; the result is
 identical to pure Python (difference ~1e-13). With NumPy, 3x more control points are allowed (more accurate model).
-Switch: *Use NumPy* in *Geological Models > Model Type*. Marching tetrahedra, desurvey and IDW stay in pure Python.
+Switch: *Use NumPy when available* in the *Settings* tab. Marching tetrahedra, desurvey and IDW stay in pure Python.
 On any NumPy error the computation is repeated in pure Python (a note goes to the Log Messages).
 
 ## Limitations
@@ -112,12 +112,28 @@ On any NumPy error the computation is repeated in pure Python (a note goes to th
   capped table preview and block drawing.
 * CSV export prefixes text cells that start with `=`, `+`, `-` or `@` with an apostrophe (spreadsheet formula injection).
 
-## Tests
-`python tests/test_core.py` - tests the computational core outside QGIS (desurvey, topography, sections, the model with
-hold-out validation, NumPy vs pure Python and the fallback, grade shell, DXF, statistics, regression tests).
-Success ends with `ALL OK`. The GUI is not covered by the tests.
+## Development: tests, checks and the project map
+Developer files are kept **outside** the plugin folder, beside it (the plugin folder contains only what belongs to the QGIS
+repository): `tests/`, `tools/`, `ARCHITECTURE.md`, `CHECKS.md`, `PROJECT_MAP.md`, `ruff.toml`, `.flake8`.
+Everything runs without QGIS and without any package, from the development folder: `python tools/run_all.py`.
+* `tests/test_core.py` (computational core), `tests/test_translations.py` (Czech catalog), `tests/test_gui_smoke.py` (GUI built
+  with stand-ins from `tests/qgis_stub.py` - construction and pure logic only), `tests/test_tools.py` (the checkers themselves).
+* `tools/check_code.py` - Flake8 / Ruff-like style rules, a Bandit-like security subset, dead code detection and the layer rules;
+  the project is kept at 0 findings. Rule table and how to extend it: `CHECKS.md`. Real Ruff / Flake8 / Bandit are run too when installed.
+* `ARCHITECTURE.md` (concepts, conventions, recipes) and `PROJECT_MAP.md` (generated: every file, who imports whom, where each
+  class / function / button handler is, which test covers which module). Regenerate the map with `python tools/project_map.py`;
+  `run_all.py` and `tests/test_tools.py` fail when it is out of date.
+The GUI itself has not been exercised inside QGIS by these tests.
 
 ## Changelog
+* **0.6.2** - developer files moved out of the plugin folder (beside it); QGIS 4 fix (`QgsTask.Flag.CanCancel`), tests no longer use `assert`, sample data generator without the `random` module.
+* **0.6.1** - developer tooling: `tools/check_code.py`, `tools/project_map.py`, `tools/run_all.py`, `ARCHITECTURE.md`, `PROJECT_MAP.md`,
+  `CHECKS.md`; the GUI stub tests moved into the project (`tests/test_gui_smoke.py`).
+* **0.6.0** - Settings tab with a gear icon: interface language (English / Czech / automatic) remembered across sessions,
+  remembered theme / window / folders, NumPy and rotation-quality settings, message options, reset to defaults; run-time
+  translation of the whole interface; `tests/test_translations.py`.
+* **0.5.0** - open CSV / TSV / Excel / ODS / GeoJSON / GeoPackage / Shapefile / DBF / DEM / LAS files directly from the layer
+  selectors; OBJ / STL / PLY wireframes; `changelog` added to `metadata.txt`.
 * **0.4.1** - code audit: dead code removed (unused `categorical_attributes`, `Accordion.setCurrentIndex/currentIndex`,
   `SectionData.depth`, `Trajectory.total_depth/warnings`, `DxfResult.counts`, the DXF writer moved into the tests, alias
   helpers); CSV export neutralises spreadsheet formula injection (`=`, `+`, `-`, `@`); sub-sampling is capped at

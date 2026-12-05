@@ -7,6 +7,8 @@ from qgis.gui import QgsColorButton
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import QComboBox
 
+from ..core.i18n import tr
+
 GEOM_X, GEOM_Y, GEOM_Z = "<geometry X>", "<geometry Y>", "<geometry Z>"
 
 HINTS = {
@@ -111,16 +113,16 @@ class LayerCombo(QComboBox):
         self.blockSignals(True)
         self.clear()
         if self.allow_none:
-            self.addItem("— none —", None)
+            self.addItem(tr("— none —"), None)
         found = 0
         for lid, lyr in QgsProject.instance().mapLayers().items():
             kind = layer_kind(lyr)
             if kind in self.kinds:
-                self.addItem(lyr.name() + _SUFFIX.get(kind, ""), lid)
+                self.addItem(lyr.name() + tr(_SUFFIX.get(kind, "")), lid)
                 found += 1
         if not found:
             wanted = {"vector": "table", "raster": "DEM", "pointcloud": "point cloud"}
-            self.addItem("- no suitable layer in the project (%s) -" % " / ".join(wanted[k] for k in self.kinds), None)
+            self.addItem(tr("- no suitable layer in the project (%s) -") % " / ".join(tr(wanted[k]) for k in self.kinds), None)
         idx = self.findData(cur) if cur is not None else -1
         if idx < 0 and self.prefer:
             for kw in self.prefer:
@@ -142,6 +144,13 @@ class LayerCombo(QComboBox):
     def layer(self):
         lid = self.currentData()
         return QgsProject.instance().mapLayer(lid) if lid else None
+
+    def select_layer(self, layer):
+        i = self.findData(layer.id())
+        if i >= 0:
+            self.setCurrentIndex(i)
+            return True
+        return False
 
     def layer_name(self):
         lyr = self.layer()
@@ -173,7 +182,7 @@ class FieldCombo(QComboBox):
         self.clear()
         lyr = self.layer_combo.layer()
         if not isinstance(lyr, QgsVectorLayer):
-            self.addItem("- not used -" if lyr is not None else "- select a layer first -", None)
+            self.addItem(tr("- not used -") if lyr is not None else tr("- select a layer first -"), None)
             return
         names = []
         for f in lyr.fields():
@@ -185,7 +194,7 @@ class FieldCombo(QComboBox):
             token = {"x": GEOM_X, "y": GEOM_Y, "z": GEOM_Z}[self.role]
             self.addItem(token, token)
         if not self.count():
-            self.addItem("- the layer has no suitable fields -", None)
+            self.addItem(tr("- the layer has no suitable fields -"), None)
             return
         pick = keep if keep in names else guess_field(names, self.role)
         if pick:

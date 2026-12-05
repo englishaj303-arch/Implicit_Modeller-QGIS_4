@@ -7,6 +7,7 @@ from qgis.PyQt.QtCore import QRect, QSize, Qt
 from qgis.PyQt.QtGui import QColor, QFont, QPainter, QPalette, QPen
 from qgis.PyQt.QtWidgets import QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
+from ..core.i18n import tr
 from .icons import icon_for_title
 
 
@@ -52,7 +53,7 @@ class _Header(QPushButton):
         p.setPen(pal.color(QPalette.ColorRole.ButtonText))
         arrow = "\u25be " if self.isChecked() else "\u25b8 "
         p.drawText(QRect(x, 2, max(10, xd - x), h - 2), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                   arrow + self._title)
+                   arrow + tr(self._title))
         p.end()
 
 

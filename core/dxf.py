@@ -191,7 +191,7 @@ def read_dxf(path, progress=None, cancelled=None):
         i += 1
     unsupported = {e[0][1] for e in ents} - {"3DFACE", "LINE", "LWPOLYLINE", "POLYLINE", "VERTEX", "SEQEND"}
     if unsupported:
-        res.warnings.append("Unsupported entities skipped: " + ", ".join(sorted(unsupported)))
+        res.warnings.append("Unsupported entities skipped: %s" % ", ".join(sorted(unsupported)))
     if not res.triangles and not res.polylines:
         res.warnings.append("No supported geometry found in the file (3DFACE, POLYFACE, POLYLINE, LINE).")
     return res

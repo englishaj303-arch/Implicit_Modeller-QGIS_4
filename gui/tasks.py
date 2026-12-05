@@ -5,10 +5,7 @@ from qgis.core import QgsTask
 
 from ..core.util import Cancelled
 
-try:
-    _CAN_CANCEL = QgsTask.Flag.CanCancel
-except AttributeError:  # older enum style
-    _CAN_CANCEL = QgsTask.CanCancel
+_CAN_CANCEL = QgsTask.Flag.CanCancel      # scoped enum (QGIS 4 / Qt6)
 
 
 class FuncTask(QgsTask):

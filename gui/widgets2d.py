@@ -3,6 +3,7 @@ from qgis.PyQt.QtCore import QPointF, QRectF, Qt
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from qgis.PyQt.QtWidgets import QWidget
 
+from ..core.i18n import tr, tr_msg
 from ..core.util import fmt_num, nice_ticks
 
 
@@ -71,7 +72,7 @@ class SectionView(_Themed):
         p.setPen(self.fg)
         if self.section is None or not self.section.samples:
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       "No section yet.\nCreate one in the Topography panel (Create Section).")
+                       tr("No section yet.\nCreate one in the Topography panel (Create Section)."))
             p.end()
             return
         if self.scale is None:
@@ -105,8 +106,8 @@ class SectionView(_Themed):
             p.drawLine(self._pt(u0, z0), self._pt(u1, z1))
         self._axes(p)
         p.setPen(self.fg)
-        p.drawText(QPointF(10, 16), "%s  ·  length %s m  ·  bottom %s m a.s.l."
-                   % (s.name, fmt_num(s.length), fmt_num(s.zbottom)))
+        p.drawText(QPointF(10, 16), tr_msg("%s  ·  length %s m  ·  bottom %s m a.s.l."
+                                           % (tr_msg(s.name), fmt_num(s.length), fmt_num(s.zbottom))))
         p.end()
 
     def _axes(self, p):
@@ -187,7 +188,7 @@ class ChartCanvas(_Themed):
         p.setPen(self.fg)
         if self.mode is None:
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       "Choose a table and fields in the Charts section to create a chart.")
+                       tr("Choose a table and fields in the Charts section to create a chart."))
             p.end()
             return
         L, R, T, B = 64, 16, 30, 46
@@ -200,7 +201,7 @@ class ChartCanvas(_Themed):
             xmin, xmax, ymin, ymax = edges[0], edges[-1], 0, max(max(counts), 1) * 1.05
             if xmax <= xmin:
                 xmax = xmin + 1.0
-            ylabel = "count"
+            ylabel = tr("count")
         else:
             xs, ys, fit, xlabel, ylabel = self.data
             title = ""

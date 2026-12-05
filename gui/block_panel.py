@@ -10,10 +10,13 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout,
 from ..core import accel
 from ..core import block_model as bm
 from ..core import estimation, meshquery, modelling
+from ..core.i18n import tr, tr_msg
 from ..core.drillholes import DrillholeData
 from ..core.util import PALETTE, category_colors, fmt_num, percentile, ramp_color
 from .accordion import Accordion
+from .combo_i18n import ctext, fill_combo, find_value
 from .common import LOG_TAG, UserError, guard, lvl, make_spin
+from .retranslate import mark_dynamic
 from .viewer3d import SceneObject
 from .widgets import FieldCombo
 
@@ -63,7 +66,7 @@ class BlockModelMixin:
         w = QWidget()
         f = QFormLayout(w)
         self.bm_src = self._reg("bm.extent", QComboBox())
-        self.bm_src.addItems(["Drillholes", "Topography", "Geological Model", "Custom"])
+        fill_combo(self.bm_src, ["Drillholes", "Topography", "Geological Model", "Custom"])
         f.addRow("Extent Source", self.bm_src)
         f.addRow(self._btn("Fit Extent", self.on_bm_fit, "Set origin and block counts to cover the chosen extent"))
         self.bm_o = [make_spin(-1e9, 1e9, 0.0, 3, 10.0) for _ in range(3)]
@@ -80,7 +83,7 @@ class BlockModelMixin:
             self.bm_d[ax].valueChanged.connect(lambda _=0, a=ax: self._bm_size_changed(a))
             self.bm_n[ax].valueChanged.connect(lambda _=0, a=ax: self._bm_count_changed(a))
             self.bm_o[ax].valueChanged.connect(lambda _=0: self._bm_update_info())
-        self.bm_info = QLabel("")
+        self.bm_info = mark_dynamic(QLabel(""))
         self.bm_info.setWordWrap(True)
         self.bm_info.setTextFormat(Qt.TextFormat.PlainText)
         f.addRow(self.bm_info)
@@ -95,9 +98,9 @@ class BlockModelMixin:
         w = QWidget()
         f = QFormLayout(w)
         self.bm_geo_src = QComboBox()
-        self.bm_geo_src.addItems([GEO_NONE, GEO_RBF])
+        fill_combo(self.bm_geo_src, [GEO_NONE, GEO_RBF])
         self.bm_sub = self._reg("bm.sub", QComboBox())
-        self.bm_sub.addItems(["1x1x1 (Centroid)", "2x2x2", "3x3x3"])
+        fill_combo(self.bm_sub, ["1x1x1 (Centroid)", "2x2x2", "3x3x3"])
         f.addRow(QLabel("Geological domain"))
         f.addRow("Source", self.bm_geo_src)
         f.addRow("Sub-sampling", self.bm_sub)
@@ -107,7 +110,7 @@ class BlockModelMixin:
         self.bm_assay = self._reg("bm.assay", FieldCombo(self.assay_layer, "assay", numeric_only=True))
         self.bm_cut = self._reg("bm.cut", make_spin(0, 1e12, 10000.0))
         self.bm_cut_mode = self._reg("bm.cutmode", QComboBox())
-        self.bm_cut_mode.addItems(["cap", "exclude"])
+        fill_combo(self.bm_cut_mode, ["cap", "exclude"])
         self.bm_power = self._reg("bm.power", make_spin(0.1, 10.0, 2.0, 2, 0.5))
         self.bm_radius = self._reg("bm.radius", make_spin(0.001, 1e9, 50.0, 2, 10.0))
         self.bm_min = self._reg("bm.min", QSpinBox())
@@ -135,22 +138,22 @@ class BlockModelMixin:
         w = QWidget()
         f = QFormLayout(w)
         self.bm_color = self._reg("bm.color", QComboBox())
-        self.bm_color.addItems(["Active", "Lithology", "Domain"])
+        fill_combo(self.bm_color, ["Active", "Lithology", "Domain"])
         self.bm_active_only = self._reg("bm.activeonly", QCheckBox("Filter Active Only"))
         self.bm_active_only.setChecked(True)
         self.bm_use_cut = self._reg("bm.usecut", QCheckBox("Use grade cut-off (on the Color By attribute)"))
         self.bm_cut_min = self._reg("bm.cutmin", make_spin(-1e9, 1e12, 0.0, 3, 0.5))
         self.bm_cut_max = self._reg("bm.cutmax", make_spin(-1e9, 1e12, 1e6, 3, 0.5))
         self.bm_slice_mode = self._reg("bm.slicemode", QComboBox())
-        self.bm_slice_mode.addItems(["All Filtered", "X Slice", "Y Slice", "Z Bench"])
+        fill_combo(self.bm_slice_mode, ["All Filtered", "X Slice", "Y Slice", "Z Bench"])
         self.bm_slice = QSlider(Qt.Orientation.Horizontal)
         self.bm_slice.setRange(0, 0)
-        self.bm_slice_lab = QLabel("0")
+        self.bm_slice_lab = mark_dynamic(QLabel("0"))
         srow = QHBoxLayout()
         srow.addWidget(self.bm_slice, 1)
         srow.addWidget(self.bm_slice_lab)
         self.bm_render = self._reg("bm.render", QComboBox())
-        self.bm_render.addItems(["Solid Faces (Outer Shell)", "Wireframe Boxes (Outer Shell)", "Centroids (Points)"])
+        fill_combo(self.bm_render, ["Solid Faces (Outer Shell)", "Wireframe Boxes (Outer Shell)", "Centroids (Points)"])
         self.bm_show2d = self._reg("bm.show2d", QCheckBox("Show in 2D View"))
         self.bm_show2d.setChecked(True)
         f.addRow("Color By", self.bm_color)
@@ -171,7 +174,7 @@ class BlockModelMixin:
         w = QWidget()
         f = QFormLayout(w)
         self.bm_sum_group = self._reg("bm.sumgroup", QComboBox())
-        self.bm_sum_group.addItems(["None", "Lithology", "Domain"])
+        fill_combo(self.bm_sum_group, ["None", "Lithology", "Domain"])
         self.bm_sum_field = QComboBox()
         self.bm_cutoffs = self._reg("bm.cutoffs", QLineEdit("0, 0.5, 1"))
         self.bm_cutoffs.setMaxLength(200)
@@ -214,9 +217,9 @@ class BlockModelMixin:
         for sp in self.bm_n:
             n *= sp.value()
         vol = self.bm_d[0].value() * self.bm_d[1].value() * self.bm_d[2].value()
-        text = "Total: %s blocks | Block volume: %s m3 | ~%d MB" % (format(n, ","), fmt_num(vol), n * 100 // 1000000)
+        text = tr_msg("Total: %s blocks | Block volume: %s m3 | ~%d MB" % (format(n, ","), fmt_num(vol), n * 100 // 1000000))
         if n > bm.MAX_BLOCKS:
-            text += " | exceeds the %s block limit" % format(bm.MAX_BLOCKS, ",")
+            text += tr_msg(" | exceeds the %s block limit" % format(bm.MAX_BLOCKS, ","))
         self.bm_info.setText(text)
 
     def _bm_grid_from_ui(self):
@@ -231,7 +234,7 @@ class BlockModelMixin:
 
     @guard
     def on_bm_fit(self):
-        src = self.bm_src.currentText()
+        src = ctext(self.bm_src)
         if src == "Drillholes":
             if self.drill is None or not self.drill.trajectories:
                 raise UserError("Load the drillhole data first (Drillholes > Get Data).")
@@ -298,19 +301,18 @@ class BlockModelMixin:
     # ------------------------------------------------------------ geology
     def _bm_refresh_sources(self):
         """Fills the geology source combo with the closed-mesh objects that are currently in the 3D scene."""
-        keep = self.bm_geo_src.currentText()
+        keep = ctext(self.bm_geo_src)
         names = [GEO_NONE, GEO_RBF] + [o.name for o in self.viewer.objects if o.tris and o.group in MESH_GROUPS]
         self.bm_geo_src.blockSignals(True)
-        self.bm_geo_src.clear()
-        self.bm_geo_src.addItems(names)
-        i = self.bm_geo_src.findText(keep)
+        fill_combo(self.bm_geo_src, names)
+        i = find_value(self.bm_geo_src, keep)
         self.bm_geo_src.setCurrentIndex(i if i >= 0 else 0)
         self.bm_geo_src.blockSignals(False)
 
     @guard
     def on_bm_assign_geology(self):
         model = self._bm_require_model()
-        src = self.bm_geo_src.currentText()
+        src = ctext(self.bm_geo_src)
         sub = self.bm_sub.currentIndex() + 1
         if src == GEO_NONE:
             raise UserError("Choose a geological domain source (the RBF model or a mesh).")
@@ -319,7 +321,7 @@ class BlockModelMixin:
             order = [self.chrono.item(i).text() for i in range(self.chrono.count())]
             if len(order) < 2:
                 raise UserError("The chronology contains fewer than two lithologies.")
-            res, smooth = self.res_combo.currentText(), self.smooth_combo.currentData()
+            res, smooth = ctext(self.res_combo), self.smooth_combo.currentData()
 
             def work(progress, cancelled):
                 b = d.bounds()
@@ -367,19 +369,19 @@ class BlockModelMixin:
             raise UserError("Estimate Grade: field %s has no valid numeric intervals." % field)
         for w in tmp.warnings[:3]:
             QgsMessageLog.logMessage(w, LOG_TAG, lvl("Warning"))
-        cut, mode = self.bm_cut.value(), self.bm_cut_mode.currentText()
+        cut, mode = self.bm_cut.value(), ctext(self.bm_cut_mode)
         if self.bm_max.value() < self.bm_min.value():
             raise UserError("Max Samples must not be smaller than Min Samples.")
         lookup = d.lithology_lookup()
         samples = []
         for hid, f_, t_, v in tmp.assays:
-            tr = d.trajectories.get(hid)
-            if tr is None:
+            traj = d.trajectories.get(hid)
+            if traj is None:
                 continue
             if mode == "exclude" and v > cut:
                 continue
             mid = (f_ + t_) / 2.0
-            x, y, z = tr.position_at(mid)
+            x, y, z = traj.position_at(mid)
             lith = DrillholeData.lookup_at(lookup[hid], mid) if hid in lookup else None
             samples.append((x, y, z, min(v, cut) if mode == "cap" else v, lith or ""))
         if not samples:
@@ -401,7 +403,7 @@ class BlockModelMixin:
     def _bm_after_estimate(self, attr, n):
         model = self.block_model
         self._bm_refresh_attr_combos()
-        i = self.bm_color.findText(attr)
+        i = find_value(self.bm_color, attr)
         if i >= 0:
             self.bm_color.setCurrentIndex(i)
         for note in accel.pop_notes():
@@ -417,18 +419,16 @@ class BlockModelMixin:
             return
         numeric = m.numeric_attributes()
         shown = [k for k in numeric if not k.endswith("_n")]
-        keep = self.bm_color.currentText()
+        keep = ctext(self.bm_color)
         self.bm_color.blockSignals(True)
-        self.bm_color.clear()
-        self.bm_color.addItems(["Active", "Lithology", "Domain"] + shown)
-        i = self.bm_color.findText(keep)
+        fill_combo(self.bm_color, ["Active", "Lithology", "Domain"] + shown)
+        i = find_value(self.bm_color, keep)
         self.bm_color.setCurrentIndex(i if i >= 0 else 0)
         self.bm_color.blockSignals(False)
         for combo in (self.bm_sum_field, self.bs_battr, self.h_battr):
-            cur = combo.currentText()
-            combo.clear()
-            combo.addItems((["(none)"] if combo is self.bm_sum_field else []) + shown)
-            j = combo.findText(cur)
+            cur = ctext(combo)
+            fill_combo(combo, (["(none)"] if combo is self.bm_sum_field else []) + shown)
+            j = find_value(combo, cur)
             combo.setCurrentIndex(j if j >= 0 else 0)
 
     def _bm_column_values(self, attr):
@@ -476,7 +476,8 @@ class BlockModelMixin:
             for i in range(n):
                 if vis[i]:
                     colors[i] = (80, 170, 90) if act[i] else (200, 90, 90)
-            return colors, {"title": "Active", "items": [("active", (80, 170, 90)), ("air / inactive", (200, 90, 90))]}
+            return colors, {"title": tr("Active"),
+                            "items": [(tr("Active"), (80, 170, 90)), (tr("air / inactive"), (200, 90, 90))]}
         if key in ("Lithology", "Domain"):
             col = m.attributes[key.lower()]
             cats = sorted({col[i] for i in range(n) if vis[i] and col[i]})
@@ -487,15 +488,15 @@ class BlockModelMixin:
             for i in range(n):
                 if vis[i]:
                     colors[i] = cmap.get(col[i], GRAY)
-            items = [(c, cmap[c]) for c in cats] + [("(none)", GRAY)]
-            return colors, {"title": key, "items": items}
+            items = [(c, cmap[c]) for c in cats] + [(tr("(none)"), GRAY)]
+            return colors, {"title": tr(key), "items": items}
         col = m.attributes[key]
         vals = sorted(v for i, v in enumerate(col) if vis[i] and isinstance(v, (int, float)) and v == v)
         if not vals:
             for i in range(n):
                 if vis[i]:
                     colors[i] = GRAY
-            return colors, {"title": key, "items": [("no values", GRAY)]}
+            return colors, {"title": key, "items": [(tr("no values"), GRAY)]}
         lo, hi = percentile(vals, 2), percentile(vals, 98)
         if hi <= lo:
             lo, hi = vals[0], vals[-1]
@@ -513,7 +514,7 @@ class BlockModelMixin:
         if m is None:
             self._refresh_lists()
             return
-        key = self.bm_color.currentText() or "Active"
+        key = ctext(self.bm_color) or "Active"
         if key not in ("Active", "Lithology", "Domain") and key not in m.attributes:
             key = "Active"              # stale choice left over from a previous model
         numeric_key = key not in ("Active", "Lithology", "Domain")
@@ -522,14 +523,14 @@ class BlockModelMixin:
         vmin = self.bm_cut_min.value() if (self.bm_use_cut.isChecked() and numeric_key) else None
         vmax = self.bm_cut_max.value() if (self.bm_use_cut.isChecked() and numeric_key) else None
         if key in ("Lithology", "Domain") and not any(m.attributes[key.lower()]):
-            self.msg("%s is empty - run Assign Geology first. Colouring by Active instead." % key, "Warning")
+            self.msg("%s is empty - run Assign Geology first. Colouring by Active instead." % tr(key), "Warning")
             key, numeric_key = "Active", False
         vis = bm.compute_visible(m, self.bm_active_only.isChecked(), key if numeric_key else None, vmin, vmax,
                                  axis, self.bm_slice.value())
         count = sum(vis)
         colors, legend = self._bm_colors(m, key, vis)
         self._bm_cache = (vis, colors)
-        render = self.bm_render.currentText()
+        render = ctext(self.bm_render)
         points = render.startswith("Centroids")
         auto = (not points) and (count > MAX_SOLID_BLOCKS or (count > AUTO_POINTS_LIMIT and axis is None))
         first = not self.viewer.objects
@@ -548,9 +549,9 @@ class BlockModelMixin:
             return
         if points or auto:
             obj = SceneObject("Block Model", "blockmodel", segs=bm.centroid_segments(m, vis, colors), seg_width=4.0)
-            note = "Showing centroids (%s blocks)." % format(count, ",")
+            note = tr_msg("Showing centroids (%s blocks)." % format(count, ","))
             if auto:
-                note += " Enable Slice Mode or a cut-off for solid blocks."
+                note += tr_msg(" Enable Slice Mode or a cut-off for solid blocks.")
         else:
             wire = render.startswith("Wireframe")
             mesh = bm.build_display_mesh(m, vis, colors, wireframe=wire)
@@ -559,7 +560,7 @@ class BlockModelMixin:
             else:
                 obj = SceneObject("Block Model", "blockmodel", mesh["verts"], mesh["tris"], color=GRAY,
                                   tri_colors=mesh["tri_colors"])
-            note = "Showing %s blocks (%s outer faces)." % (format(count, ","), format(mesh["faces"], ","))
+            note = tr_msg("Showing %s blocks (%s outer faces)." % (format(count, ","), format(mesh["faces"], ",")))
         self._add_object(obj, fit=first)
         self.viewer.legend = legend
         self.viewer._invalidate()
@@ -578,9 +579,9 @@ class BlockModelMixin:
     def on_bm_summary(self):
         m = self._bm_require_model()
         bm.update_tonnage(m, self.bm_density.value())
-        field = self.bm_sum_field.currentText()
+        field = ctext(self.bm_sum_field)
         field = None if field in ("", "(none)") else field
-        group = {"None": None, "Lithology": "lithology", "Domain": "domain"}[self.bm_sum_group.currentText()]
+        group = {"None": None, "Lithology": "lithology", "Domain": "domain"}[ctext(self.bm_sum_group)]
         if group and not any(m.attributes[group]):
             raise UserError("The %s attribute is empty - run Assign Geology first." % group)
         text = self.bm_cutoffs.text().strip()
@@ -597,8 +598,9 @@ class BlockModelMixin:
             if field is None:
                 raise UserError("Cut-offs need a grade attribute.")
         rows = bm.compute_resource_summary(m, field, group, cutoffs)
-        self._bm_show_table(bm.SUMMARY_COLUMNS, rows, "Resource Summary - %s%s" % (
-            field or "no grade", ", by " + group if group else ""))
+        suffix = tr_msg(", by %s" % group) if group else ""
+        self._bm_show_table([tr(h) for h in bm.SUMMARY_COLUMNS], rows,
+                            tr_msg("Resource Summary - %s%s" % (tr(field or "no grade"), suffix)))
 
     def _bm_show_table(self, headers, rows, title):
         self.table.clear()
@@ -636,8 +638,8 @@ class BlockModelMixin:
             rows.append([ix, iy, iz] + list(g.center(ix, iy, iz)) + [m.attributes[a][idx] for a in attrs])
             if len(rows) >= limit:
                 break
-        self._bm_show_table(headers, rows, "Block table (first %d blocks%s)" % (
-            len(rows), ", active only" if only_active else ""))
+        self._bm_show_table(headers, rows, tr_msg("Block table (first %d blocks%s)" % (
+            len(rows), tr(", active only") if only_active else "")))
 
     @guard
     def on_bm_export(self):
