@@ -11,6 +11,8 @@ _BY_TITLE = {
     "Geological Models": "geological_models",
     "Block Models": "block_models",
     "Charts": "charts",
+    "Data": "data",
+    "Settings": "settings",
 }
 _CACHE = {}
 

@@ -51,7 +51,9 @@ class Trajectory:
     def _advance(p, t1, t2, dmd):
         dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(t1, t2))))
         beta = math.acos(dot)
-        rf = 1.0 if beta < 1e-9 else math.tan(beta / 2.0) / (beta / 2.0)
+        # a turn of ~180 degrees between two stations is physically impossible (damaged data): tan(beta / 2) would
+        # explode, so such a segment is treated as straight instead of throwing the hole out of the model
+        rf = 1.0 if beta < 1e-9 or beta > 0.99 * math.pi else math.tan(beta / 2.0) / (beta / 2.0)
         h = dmd / 2.0 * rf
         return tuple(p[k] + h * (t1[k] + t2[k]) for k in range(3))
 
@@ -244,7 +246,7 @@ class DrillholeData:
 
     def sample_geology(self, step, allowed=None):
         """Points along holes with lithology: [((x,y,z), lith)]."""
-        if not step > 0:
+        if not (step > 0):          # also catches NaN
             raise ValueError("Sampling step must be positive (got %r)." % (step,))
         lk = self.lithology_lookup()
         out = []

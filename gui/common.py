@@ -1,4 +1,5 @@
 """Helpers shared by the window and its panels: logging, user errors, the error guard decorator."""
+import contextlib
 import functools
 import traceback
 
@@ -16,6 +17,15 @@ def lvl(name):
 
 class UserError(Exception):
     """Input error the user should fix (shown in the message bar)."""
+
+
+@contextlib.contextmanager
+def file_errors():
+    """Turns OSError (locked file, no permission, full disk) of a file write into a readable UserError."""
+    try:
+        yield
+    except OSError as exc:
+        raise UserError("The file cannot be written: %s" % exc) from exc
 
 
 def guard(fn):

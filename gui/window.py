@@ -22,7 +22,7 @@ from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubl
 from ..core import accel
 from ..core.i18n import tr, tr_msg
 from ..core import meshio
-from ..core import modelling, stats
+from ..core import interpretation, modelling, stats, viewstate
 from ..core.drillholes import DrillholeData
 from ..core.export import write_obj
 from ..core.section import build_section
@@ -31,8 +31,14 @@ from ..core.util import PALETTE, category_colors, percentile, ramp_color, to_flo
 from .accordion import Accordion
 from .block_panel import BlockModelMixin
 from .combo_i18n import ctext, fill_combo, select_value
-from .common import LOG_TAG, UserError, guard, lvl, make_spin
-from .file_loader import open_file_as_layer, table_filter, topo_filter
+from .data_panel import DataPanelMixin
+from .geostat_panel import GeostatMixin
+from .interpret_panel import InterpretationMixin
+from .mesh_panel import MeshQualityMixin
+from .section_panel import SectionToolsMixin
+from .view_panel import ViewPanelMixin
+from .common import LOG_TAG, UserError, file_errors, guard, lvl, make_spin
+from .file_loader import HELP, format_help, open_file_as_layer, table_filter, topo_filter
 from .icons import icon
 from .retranslate import mark_dynamic, retranslate_widgets
 from .settings_panel import SettingsMixin, plugin_version
@@ -50,7 +56,11 @@ def _label_ge(threshold, value):
     return 1.0 if value >= threshold else -1.0
 
 
-class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
+MAX_CONFIG_BYTES = 5 * 1024 * 1024      # settings files are a few kB; larger files are not settings
+
+
+class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, SectionToolsMixin, InterpretationMixin,
+                             ViewPanelMixin, SettingsMixin, BlockModelMixin, QMainWindow):
     """Stand-alone non-modal window above the main QGIS window."""
 
     visibilityChanged = pyqtSignal(bool)
@@ -83,6 +93,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         outer.setContentsMargins(4, 4, 4, 4)
         split = QSplitter(Qt.Orientation.Horizontal)
         self.left = self._build_left()
+        self._data_connect()
         split.addWidget(self.left)
         split.addWidget(self._build_right())
         split.setStretchFactor(0, 0)
@@ -122,6 +133,10 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         retranslate_widgets(self)
         self._update_topo_widgets()
         self._bm_update_info()
+        self._data_refresh()
+        self._interp_load()
+        self._interp_refresh_units()
+        QgsProject.instance().readProject.connect(self._on_project_read_interp)
         self.set_version.setText(tr_msg("Implicit Modeller %s (QGIS 4)" % plugin_version()))
         self._refresh_lists()
         for button in self.findChildren(ColorButton):
@@ -141,11 +156,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         h.addWidget(combo, 1)
         btn = QToolButton()
         btn.setText("...")
-        files = "CSV, TSV, TXT, Excel .xlsx/.xls, ODS, GeoJSON, GeoPackage, Shapefile"
-        if kind == "topo":
-            btn.setToolTip("Open a data file (%s, DEM raster, LAS/LAZ point cloud) and use it here" % files)
-        else:
-            btn.setToolTip("Open a data file (%s) and use it here" % files)
+        btn.setToolTip(HELP["topo" if kind == "topo" else "table"])       # translated by retranslate_widgets
         btn.clicked.connect(lambda checked=False, c=combo, k=kind: self.on_load_file(c, k))
         h.addWidget(btn)
         return row
@@ -183,12 +194,15 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
     # ---------------------------------------------------------------- left
     def _build_left(self):
         tb = Accordion(exclusive=True)
+        data_page = self._page_data()
+        tb.addItem(data_page, "Data")
         tb.addItem(self._page_topography(), "Topography")
         tb.addItem(self._page_drillholes(), "Drillholes")
         tb.addItem(self._page_wireframing(), "Wireframing")
         tb.addItem(self._page_models(), "Geological Models")
         tb.addItem(self._page_blocks(), "Block Models")
         tb.addItem(self._page_charts(), "Charts")
+        tb.addItem(self._build_settings_tab(), "Settings")
         holder = QWidget()
         hl = QVBoxLayout(holder)
         hl.setContentsMargins(0, 0, 0, 0)
@@ -255,7 +269,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             text = "Point cloud: at most Max points points are loaded (the layer index must be finished)."
         else:
             text = "Point table: choose the X, Y, Z fields (or coordinates from the geometry)."
-        self.topo_hint.setText(tr(text))
+        self.topo_hint.setText(tr(text) + "\n" + format_help("topo"))
 
     def _page_drillholes(self):
         page = QWidget()
@@ -280,6 +294,9 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
                       "(Add Delimited Text Layer > No geometry, Detect field types). Sample data: sample_data/.")
         hint.setWordWrap(True)
         f.addRow(hint)
+        formats = QLabel(HELP["table"])
+        formats.setWordWrap(True)
+        f.addRow(formats)
         inner.addItem(w, "Drillhole Tables")
         # collar
         w = QWidget()
@@ -325,6 +342,8 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             f.addRow(t, c)
         f.addRow(self._btn("View Table", lambda: self.on_view_table(self.assay_layer)))
         inner.addItem(w, "Assay Fields")
+        inner.addItem(self._page_compositing(), "Compositing")
+        inner.addItem(self._page_section_from_holes(), "Section from Holes")
         lay.addWidget(inner, 1)
         # mode and actions
         box = QWidget()
@@ -386,7 +405,11 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         f.addRow("Wireframe Name", self.wf_name)
         f.addRow("Path", prow)
         f.addRow(self._btn("Import", self.on_import_wireframe))
+        formats = QLabel(HELP["mesh"])
+        formats.setWordWrap(True)
+        f.addRow(formats)
         inner.addItem(w, "External Wireframe")
+        inner.addItem(self._page_mesh_quality(), "Mesh Quality")
         return inner
 
     def _page_models(self):
@@ -408,7 +431,15 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         self.smooth_combo.setCurrentIndex(1)
         f.addRow("Resolution", self.res_combo)
         f.addRow("Smoothing", self.smooth_combo)
+        self.mesh_smooth_combo = self._reg("model.meshsmooth", QComboBox())
+        fill_combo(self.mesh_smooth_combo, list(modelling.MESH_SMOOTHING))
+        self.mesh_smooth_combo.setCurrentIndex(1)
+        self.mesh_smooth_combo.setToolTip("Smooths the surface of the generated bodies (Taubin smoothing: the volume "
+                                          "is kept and no point moves more than half a grid cell)")
+        f.addRow("Mesh smoothing", self.mesh_smooth_combo)
         lay.addWidget(box)
+        lay.addWidget(self._page_clip_models())
+        lay.addWidget(self._page_interpretation())
         return w
 
     def _page_charts(self):
@@ -467,6 +498,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         f.addRow("Field Y", self.sc_y)
         f.addRow(self._btn("Plot Scatter", self.on_scatter))
         inner.addItem(w, "Scatter Plot")
+        self._chart_extra_pages(inner)
         return inner
 
     # ---------------------------------------------------------------- right
@@ -497,11 +529,15 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         self.bg_button.colorChanged.connect(self._apply_bg)
         top.addWidget(self.bg_button)
         lay.addLayout(top)
+        lay.addWidget(self._build_view_bar())
 
         self.viewer = Viewer3D()
+        self._view_bar_ready()
         self.viewer.digitized.connect(self.on_section_digitized)
         self.viewer.digitizingCancelled.connect(self._dig_cancelled)
         self.view2d = SectionView()
+        self.view2d.pointPicked.connect(self._on_interp_point)
+        self.view2d.lineFinished.connect(self._on_interp_line)
         self.chart = ChartCanvas()
         self.table = QTableWidget()
         self.table_title = mark_dynamic(QLabel(""))
@@ -525,13 +561,14 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         r.addWidget(self.vexag_spin)
         r.addStretch(1)
         l2.addLayout(r)
+        l2.addLayout(self._section_toolbar())
+        l2.addLayout(self._interpretation_toolbar())
         l2.addWidget(self.view2d, 1)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.viewer, "3D View")
         self.tabs.addTab(w2, "2D View")
         self.tabs.addTab(self.chart, "Charts")
         self.tabs.addTab(tw, "Tables")
-        self.tabs.addTab(self._build_settings_tab(), icon("settings"), "Settings")
         lay.addWidget(self.tabs, 1)
 
         bottom = QHBoxLayout()
@@ -714,6 +751,13 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         self.list3d.blockSignals(False)
         if hasattr(self, "bm_geo_src"):
             self._bm_refresh_sources()
+        if hasattr(self, "clip_target"):
+            self._clip_refresh()
+        if hasattr(self, "mesh_combo"):
+            self._mesh_refresh_combo()
+        if hasattr(self, "clip_labels") and hasattr(self, "viewer"):
+            self._clip_labels_refresh()
+        self._data_schedule()
 
     def _obj_of(self, item):
         oid = item.data(Qt.ItemDataRole.UserRole)
@@ -725,6 +769,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             o.visible = item.checkState() == Qt.CheckState.Checked
             self.viewer._invalidate()
 
+    @guard
     def _menu3d(self, pos):
         item = self.list3d.itemAt(pos)
         if item is None:
@@ -762,7 +807,8 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             path, _ = QFileDialog.getSaveFileName(self, tr("Export OBJ"), self._start_path(o.name + ".obj"),
                                                    "Wavefront OBJ (*.obj)")
             if path:
-                write_obj(path, o.verts, o.tris, o.name)
+                with file_errors():
+                    write_obj(path, o.verts, o.tris, o.name)
                 self.msg("Exported: " + path, "Success")
         self._refresh_lists()
 
@@ -874,6 +920,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
                                      lod=lod), fit=True)
         extra = tr_msg(" (%d rows with invalid values skipped)" % skipped) if skipped else ""
         self.msg("Topography created: %d x %d nodes%s." % (topo.nx, topo.ny, extra), "Success")
+        self._data_schedule()
         self.tabs.setCurrentIndex(0)
 
     # ================================================================ sections
@@ -898,7 +945,13 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
     @guard
     def on_section_digitized(self, pts):
         self.btn_section.setText("Create Section")
+        self._register_section(pts)
+
+    def _register_section(self, pts):
+        """Builds a section along `pts`, adds it to the 3D scene and the 2D list and shows it."""
         n = len(self.sections) + 1
+        while any(s.name == "Section %d" % n for s, _ in self.sections):
+            n += 1
         sec = build_section("Section %d" % n, pts, self.sec_depth.value(), self.sec_color.rgb(), self.topo)
         v, t = sec.mesh()
         obj = SceneObject(sec.name, "section", v, t, color=sec.color, opacity=0.9)
@@ -908,7 +961,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         it.setData(Qt.ItemDataRole.UserRole, sec.name)
         self.list2d.addItem(it)
         self.list2d.setCurrentItem(it)
-        self.msg("%s created (length %.1f m)." % (sec.name, sec.length), "Success")
+        self.msg("%s created (length %.1f m, %d bends)." % (sec.name, sec.length, len(sec.bends)), "Success")
 
     def _drop_section(self, name, remove_3d=True, remove_2d=True):
         """Removes the section everywhere it is registered (3D scene, 2D list, self.sections)."""
@@ -937,8 +990,12 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             self.view2d.clear()
             return
         prof = sec.drill_profile(self.plot_segs, self.buffer_spin.value()) if self.plot_segs else []
-        self.view2d.set_section(sec, prof, self._bm_rects_for(sec))
+        self._apply_2d_options()
+        self.view2d.interp = self._interp_for_view(sec)
+        bodies = self._section_bodies(sec) if self.chk_bodies.isChecked() else []
+        self.view2d.set_section(sec, prof, self._bm_rects_for(sec), bodies, self._section_ties(sec))
 
+    @guard
     def _menu2d(self, pos):
         item = self.list2d.itemAt(pos)
         if item is None:
@@ -946,6 +1003,9 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         name = item.data(Qt.ItemDataRole.UserRole)
         m = QMenu(self)
         a_png = m.addAction("Export PNG…")
+        a_svg = m.addAction("Export SVG…")
+        a_pdf = m.addAction("Export PDF…")
+        a_map = m.addAction("Add to QGIS Map…")
         a_csv = m.addAction("Export profile CSV…")
         a_rm = m.addAction("Remove")
         act = m.exec(self.list2d.mapToGlobal(pos))
@@ -954,46 +1014,56 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             return
         if act == a_rm:
             self._drop_section(name)              # also removes the 3D object of the section
+        elif act == a_svg:
+            self.on_export_section_vector("svg", sec)
+        elif act == a_pdf:
+            self.on_export_section_vector("pdf", sec)
+        elif act == a_map:
+            self.on_section_to_map(sec)
         elif act == a_png:
             self.list2d.setCurrentItem(item)
             self._refresh_2d()
             path, _ = QFileDialog.getSaveFileName(self, tr("Export PNG"), self._start_path(name + ".png"), "PNG (*.png)")
             if path:
-                self.view2d.grab().save(path)
+                if not self.view2d.grab().save(path):
+                    raise UserError("The file cannot be written: %s" % path)
                 self.msg("Exported: " + path, "Success")
         elif act == a_csv:
             path, _ = QFileDialog.getSaveFileName(self, tr("Export CSV"), self._start_path(name + ".csv"), "CSV (*.csv)")
             if path:
-                with open(path, "w", newline="", encoding="utf-8") as fh:
+                with file_errors(), open(path, "w", newline="", encoding="utf-8") as fh:
                     fh.write(sec.profile_csv())
                 self.msg("Exported: " + path, "Success")
 
     # ================================================================ drillholes
     def _read_drill_tables(self):
+        self._require_inputs()
         collar = self._need(self.collar_layer.layer(), "Collar")
         d = DrillholeData()
-        d.load_collars(self._read(collar, [self._field(self.c_id, "Collar HoleID"), self._field(self.c_x, "Collar X"),
-                                           self._field(self.c_y, "Collar Y"), self._field(self.c_z, "Collar Z")]))
+        d.load_collars(self._read_tipped(collar, [self._field(self.c_id, "Collar HoleID"),
+                                                  self._field(self.c_x, "Collar X"), self._field(self.c_y, "Collar Y"),
+                                                  self._field(self.c_z, "Collar Z")], (False, True, True, True)))
         if not d.collars:
             raise UserError("Collar: no valid row. Check the field mapping and that the fields are numeric.")
         survey = self.survey_layer.layer()
         if survey is not None:
-            d.load_survey(self._read(survey, [self._field(self.s_id, "Survey HoleID"),
-                                              self._field(self.s_depth, "Survey Depth"),
-                                              self._field(self.s_dip, "Survey Dip"),
-                                              self._field(self.s_az, "Survey Azimuth")]))
+            d.load_survey(self._read_tipped(survey, [self._field(self.s_id, "Survey HoleID"),
+                                                     self._field(self.s_depth, "Survey Depth"),
+                                                     self._field(self.s_dip, "Survey Dip"),
+                                                     self._field(self.s_az, "Survey Azimuth")],
+                                            (False, True, True, True)))
         else:
             d.warnings.append("No Survey selected - all holes will be vertical.")
         geo = self.geo_layer.layer()
         if geo is not None:
             gfields = [self._field(self.g_id, "Geology HoleID"), self._field(self.g_from, "Geology From"),
                        self._field(self.g_to, "Geology To"), self._field(self.g_lith, "Lithology")]
-            d.load_geology(self._read(geo, gfields))
+            d.load_geology(self._read_tipped(geo, gfields, (False, True, True, False)))
         assay = self.assay_layer.layer()
         if assay is not None:
             afields = [self._field(self.a_id, "Assay HoleID"), self._field(self.a_from, "Assay From"),
                        self._field(self.a_to, "Assay To"), self._field(self.a_val, "Assay")]
-            d.load_assays(self._read(assay, afields))
+            d.load_assays(self._read_tipped(assay, afields, (False, True, True, True)))
         return d
 
     @guard
@@ -1029,6 +1099,9 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         if d.warnings:
             txt += tr(" Warnings: ") + "; ".join(tr_msg(w) for w in d.warnings[:3]) + (" …" if len(d.warnings) > 3 else "")
         self.msg(txt, "Warning" if d.warnings else "Success")
+        self._holes_refresh()
+        self._interp_refresh_units()
+        self._data_schedule()
         if then:
             then()
 
@@ -1121,7 +1194,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
                 self.viewer.remove_object(old)
         for i, (name, v, t) in enumerate(bodies):
             col = (colors or {}).get(name) or PALETTE[i % len(PALETTE)]
-            self._add_object(SceneObject(name, group, v, t, color=col, opacity=opacity, pickable=True))
+            self._add_object(SceneObject(name, group, v, t, color=col, opacity=opacity, pickable=True, smooth=True))
         self.viewer.fit()
         for note in accel.pop_notes():
             QgsMessageLog.logMessage(note, LOG_TAG, lvl("Warning"))
@@ -1138,13 +1211,15 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         if len(order) < 2:
             raise UserError("The chronology contains fewer than two lithologies - load Geology and press Get Data.")
         res, smooth = ctext(self.res_combo), self.smooth_combo.currentData()
+        mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
+        controls = self._interp_controls(order)
 
         def work(progress, cancelled):
             b = d.bounds()
             diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
             samples = d.sample_geology(max(0.5, diag / 150.0), allowed=set(order))
             return modelling.build_stratigraphic_model(samples, order, b, topo_fn, ztop, res, smooth,
-                                                       progress, cancelled)
+                                                       progress, cancelled, mesh_smooth, controls)
 
         self._run("Building geological model", work, lambda r: self._show_bodies(
             "model", r[0], r[1], colors=self.lith_colors))
@@ -1157,13 +1232,15 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             raise UserError("No lithology - load Geology and press Get Data.")
         smooth = 1e-4 if ctext(self.lw_type) == "Vein" else 1e-3
         res = ctext(self.res_combo)
+        mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
+        extra = self._interp_body_extra(lith, d.bounds())
 
         def work(progress, cancelled):
             b = d.bounds()
             diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
             items = [(p, name == lith) for p, name in d.sample_geology(max(0.5, diag / 150.0))]
             return modelling.build_indicator_bodies(items, [(lith, lambda t: 1.0 if t else -1.0)], b, topo_fn, ztop,
-                                                    res, smooth, progress, cancelled)
+                                                    res, smooth, progress, cancelled, mesh_smooth, extra)
 
         self._run("Modelling lithology", work, lambda r: self._show_bodies("lithology", r[0], r[1],
                                                                              colors=self.lith_colors))
@@ -1186,6 +1263,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         rows = self._read(assay, [self._field(self.a_id, "Assay HoleID"), self._field(self.a_from, "Assay From"),
                                   self._field(self.a_to, "Assay To"), field])
         res = ctext(self.res_combo)
+        mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
         tmp = DrillholeData()                  # load and check the data right away in the main thread (it is fast)
         tmp.load_assays(rows)
         if not tmp.assays:
@@ -1202,7 +1280,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             items = d.sample_assays(tmp.assays)
             spec = [("Grade ≥ %g" % t, partial(_label_ge, t)) for t in ths]
             return modelling.build_indicator_bodies(items, spec, d.bounds(), topo_fn, ztop, res, 1e-3,
-                                                    progress, cancelled)
+                                                    progress, cancelled, mesh_smooth)
 
         def done(r):
             bodies, warns = r
@@ -1323,7 +1401,8 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
     def _config_dict(self):
         chrono = [self.chrono.item(i).text() for i in range(self.chrono.count())]
         cfg = {"version": 1, "widgets": {}, "chronology": chrono,
-               "lith_colors": {k: list(v) for k, v in self.lith_colors.items()}}
+               "lith_colors": {k: list(v) for k, v in self.lith_colors.items()},
+               "bookmarks": dict(self.bookmarks), "interpretations": list(self.interpretations)}
         for k, w in self._persist.items():
             if isinstance(w, LayerCombo):
                 cfg["widgets"][k] = w.layer_name()
@@ -1346,7 +1425,7 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, tr("Save settings"), self._start_path("implicit_modeller.json"),
                                               "JSON (*.json)")
         if path:
-            with open(path, "w", encoding="utf-8") as fh:
+            with file_errors(), open(path, "w", encoding="utf-8") as fh:
                 json.dump(self._config_dict(), fh, indent=2, ensure_ascii=False)
             self.msg("Settings saved: " + path, "Success")
 
@@ -1357,7 +1436,11 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
             return
         try:
             with open(path, encoding="utf-8") as fh:
-                cfg = json.load(fh)
+                text = fh.read(MAX_CONFIG_BYTES + 1)             # bounded read: a wrong, huge file is refused
+            if len(text) > MAX_CONFIG_BYTES:
+                raise UserError("The settings file is too large (over %d MB) - this is not a settings file."
+                                % (MAX_CONFIG_BYTES // 1024 // 1024))
+            cfg = json.loads(text)
         except (OSError, ValueError) as exc:
             raise UserError("The settings file cannot be read: %s" % exc) from exc
         if not isinstance(cfg, dict) or not isinstance(cfg.get("widgets", {}), dict):
@@ -1406,6 +1489,19 @@ class ImplicitModellerWindow(SettingsMixin, BlockModelMixin, QMainWindow):
                     isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in v)
                 if is_rgb:
                     self.lith_colors[str(k)] = tuple(v)
+        saved_interp = interpretation.clean_items(cfg.get("interpretations", []))
+        if saved_interp:
+            known = {i["id"] for i in self.interpretations}
+            for item in saved_interp:
+                if item["id"] in known:
+                    item["id"] = interpretation.next_id(self.interpretations)
+                self.interpretations.append(item)
+            self._interp_changed()
+        saved_views = viewstate.clean_bookmarks(cfg.get("bookmarks", {}))
+        if saved_views:
+            self.bookmarks.update(saved_views)
+            self._bookmarks_store()
+            self._bookmark_items()
         chrono = cfg.get("chronology", [])
         if isinstance(chrono, list):
             self.chrono.clear()

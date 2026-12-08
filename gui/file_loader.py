@@ -20,6 +20,21 @@ _TABLES = "*.csv *.tsv *.txt *.dat *.xlsx *.xlsm *.xls *.ods *.json *.geojson *.
 _RASTERS = "*.tif *.tiff *.asc *.img *.vrt *.dem *.hgt *.grd *.nc *.bil"
 
 
+HELP = {
+    "table": "Tables / drillhole data / points: CSV, TSV, TXT, DAT, XYZ, Excel (.xlsx, .xlsm, .xls), "
+             "OpenDocument (.ods), GeoJSON, GeoPackage, Shapefile, DBF, SQLite (including layers without geometry).",
+    "topo": "Topography: DEM rasters (GeoTIFF, ASC, IMG), LAS/LAZ point clouds (the layer index must be finished; "
+            "the number of points is limited), point layers or tables (X/Y/Z fields or geometry).",
+    "mesh": "Wireframes / surfaces: DXF (ASCII), OBJ, STL (ASCII and binary), PLY (ASCII and binary).",
+}
+
+
+def format_help(kind="all"):
+    """What the plugin can open (shown in the Data card and in tooltips). kind: table, topo, mesh or all."""
+    keys = ("table", "topo", "mesh") if kind == "all" else (kind,)
+    return "\n".join(tr(HELP[k]) for k in keys)
+
+
 def _groups():
     return [tr("CSV / text") + " (*.csv *.tsv *.txt *.dat *.xyz *.pts)",
             tr("Excel / OpenDocument") + " (*.xlsx *.xlsm *.xls *.ods)",
@@ -30,6 +45,12 @@ def _groups():
 def table_filter():
     """File dialog filter for data tables (group names in the active language)."""
     return ";;".join([tr("Data tables") + " (%s)" % _TABLES] + _groups() + [tr("All files") + " (*)"])
+
+
+def multi_filter():
+    """File dialog filter for opening several files at once (tables, DEM rasters, point clouds)."""
+    return ";;".join([tr("All supported data files") + " (%s *.las *.laz *.xyz %s)" % (_RASTERS, _TABLES),
+                      tr("All files") + " (*)"])
 
 
 def topo_filter():
@@ -48,7 +69,10 @@ def _find_loaded(path):
     variants = {_norm(os.path.abspath(path)), _norm(Path(path).resolve().as_uri())}
     for lyr in QgsProject.instance().mapLayers().values():
         src = _norm(lyr.source())
-        if any(v in src for v in variants) and "layername=" not in src:
+        if "layername=" in src:
+            continue
+        # compare the whole path (the part before '|' / '?'), not a substring: data.csv is not data.csv_backup
+        if src.split("|", 1)[0].split("?", 1)[0] in variants:
             return lyr
     return None
 
@@ -75,6 +99,8 @@ def _open_table(path, parent):
         sheet, ok = QInputDialog.getItem(parent, tr("Select sheet"), tr("Sheet / layer in %s:") % base, sheets, 0, False)
         if not ok:
             return None
+        if any(ch in sheet for ch in '|"\'\n\r'):
+            raise UserError(tr("The sheet name contains a character that cannot be used (| or quotes) - rename the sheet."))
         return _checked(QgsVectorLayer("%s|layername=%s%s" % (path, sheet, options), "%s - %s" % (base, sheet), "ogr"),
                         "the sheet", path)
     if options:

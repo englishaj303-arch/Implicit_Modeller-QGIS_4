@@ -1,5 +1,6 @@
 """Block model: grid definition, column-oriented storage, topography clipping, display geometry,
 resource summary and CSV export. Pure Python (no NumPy needed)."""
+import bisect
 import csv
 import math
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ class BlockGridSpec:
             raise ValueError("The grid origin and block size must be finite numbers.")
         if self.dx <= 0 or self.dy <= 0 or self.dz <= 0:
             raise ValueError("Block dimensions (dX, dY, dZ) must be positive.")
+        if not all(isinstance(n, int) and not isinstance(n, bool) for n in (self.nx, self.ny, self.nz)):
+            raise ValueError("Block counts (nX, nY, nZ) must be whole numbers.")
         if self.nx <= 0 or self.ny <= 0 or self.nz <= 0:
             raise ValueError("Block counts (nX, nY, nZ) must be positive.")
         if self.azimuth != 0.0:
@@ -438,3 +441,94 @@ def assign_inside(model, attr, name, inside, owners, min_fraction=0.5):
             frac[idx] = f
             marked += 1
     return marked
+
+
+def clip_blocks(model, selected, owners, keep_selected=True):
+    """Limits the active blocks by a region (closed mesh, or the side of a surface).
+
+    selected[i] says whether sample point i lies in the region; owners[i] is its block (see sub_points).
+    keep_selected=True keeps what is inside the region (a vein, a lens), False removes it (an excavation).
+    Blocks that are partly inside keep that share of their volume_fraction (more exact with sub-sampling).
+    Returns (blocks removed, blocks kept); tonnage is recalculated."""
+    a = model.attributes
+    hit, total = {}, {}
+    for flag, idx in zip(selected, owners):
+        total[idx] = total.get(idx, 0) + 1
+        if flag:
+            hit[idx] = hit.get(idx, 0) + 1
+    removed = kept = 0
+    for idx, t in total.items():
+        share = hit.get(idx, 0) / t
+        keep = share if keep_selected else 1.0 - share
+        if keep <= 1e-12:
+            a["active"][idx] = False
+            a["volume_fraction"][idx] = 0.0
+            removed += 1
+        else:
+            a["volume_fraction"][idx] *= keep
+            kept += 1
+    update_tonnage(model)
+    return removed, kept
+
+
+def parse_cutoffs(text, max_n=50):
+    """'0, 0.5; 1' -> [0.0, 0.5, 1.0] (commas or semicolons); an empty text gives None (= no cut-off)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        cuts = [float(x) for x in text.replace(";", ",").split(",") if x.strip()]
+    except ValueError as exc:
+        raise ValueError("Cut-offs must be comma-separated numbers.") from exc
+    if not all(math.isfinite(c) for c in cuts):
+        raise ValueError("Cut-offs must be finite numbers.")
+    if len(cuts) > max_n:
+        raise ValueError("Use at most %d cut-offs." % max_n)
+    return cuts or None
+
+
+COMPARE_COLUMNS = ["Attribute"] + SUMMARY_COLUMNS
+
+
+def compare_grades(model, fields, group_attr=None, cutoffs=None):
+    """Resource summary of several grade attributes side by side (different elements, or the same element
+    estimated by different methods). Rows follow COMPARE_COLUMNS: [attribute] + summary row."""
+    if not fields:
+        raise ValueError("Choose at least one grade attribute.")
+    rows = []
+    for f in fields:
+        for row in compute_resource_summary(model, f, group_attr, cutoffs):
+            rows.append([f] + row)
+    return rows
+
+
+def grade_tonnage_curve(model, field, steps=30, group_attr=None, group=None):
+    """Grade-tonnage curve of one grade attribute: [(cut-off, tonnage, mean grade, contained metal)] for `steps` + 1
+    cut-offs spread evenly between the lowest and the highest block grade (blocks with grade >= cut-off).
+
+    group_attr / group restrict the curve to one lithology or domain. Mean grade is tonnage weighted."""
+    a = model.attributes
+    grades = a.get(field)
+    if grades is None:
+        raise ValueError("Unknown block attribute: %s" % field)
+    if steps < 2 or steps > 500:
+        raise ValueError("The number of steps must be between 2 and 500.")
+    groups = a.get(group_attr) if group_attr else None
+    pairs = sorted((grades[i], a["tonnage"][i]) for i in range(model.grid.total_blocks)
+                   if a["active"][i] and grades[i] is not None and a["tonnage"][i] > 0
+                   and (groups is None or (groups[i] or "(none)") == group))
+    if not pairs:
+        raise ValueError("No estimated blocks with a tonnage - estimate the grade and check the density first.")
+    lo, hi = pairs[0][0], pairs[-1][0]
+    tons = [0.0] * (len(pairs) + 1)          # suffix sums: tons[i] = tonnage of pairs[i:]
+    metal = [0.0] * (len(pairs) + 1)
+    for i in range(len(pairs) - 1, -1, -1):
+        tons[i] = tons[i + 1] + pairs[i][1]
+        metal[i] = metal[i + 1] + pairs[i][1] * pairs[i][0]
+    out = []
+    keys = [g for g, _ in pairs]
+    for k in range(steps + 1):
+        cut = lo + (hi - lo) * k / steps
+        i = bisect.bisect_left(keys, cut - 1e-12 * max(1.0, abs(cut)))
+        out.append((cut, tons[i], (metal[i] / tons[i]) if tons[i] > 0 else None, metal[i]))
+    return out

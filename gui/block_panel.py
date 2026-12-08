@@ -5,23 +5,29 @@ import math
 from qgis.core import QgsMessageLog
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                                 QSlider, QSpinBox, QTableWidgetItem, QWidget)
+                                 QListWidget, QListWidgetItem, QSlider, QSpinBox, QTableWidgetItem, QWidget)
 
 from ..core import accel
 from ..core import block_model as bm
 from ..core import estimation, meshquery, modelling
+from ..core.anisotropy import Ellipsoid
+from ..core.compositing import composite_intervals
+from ..core.variogram import Variogram
 from ..core.i18n import tr, tr_msg
 from ..core.drillholes import DrillholeData
 from ..core.util import PALETTE, category_colors, fmt_num, percentile, ramp_color
 from .accordion import Accordion
-from .combo_i18n import ctext, fill_combo, find_value
-from .common import LOG_TAG, UserError, guard, lvl, make_spin
+from .combo_i18n import Raw, ctext, fill_combo, find_value
+from .common import LOG_TAG, UserError, file_errors, guard, lvl, make_spin
 from .retranslate import mark_dynamic
 from .viewer3d import SceneObject
 from .widgets import FieldCombo
 
 GEO_NONE = "None"
 GEO_RBF = "Geological Model (RBF)"
+METHODS = ("IDW", "Nearest Neighbour", "Ordinary Kriging")
+METHOD_SUFFIX = {"IDW": "", "Nearest Neighbour": "_nn", "Ordinary Kriging": "_ok"}
+CLIP_MODES = ("Keep inside mesh", "Remove inside mesh", "Keep below surface", "Keep above surface")
 MESH_GROUPS = ("wireframe", "gradeshell", "lithology", "model")
 RESERVED = {"active", "lithology", "domain", "domain_fraction", "volume_fraction", "density", "tonnage"}
 GRAY = (170, 170, 170)
@@ -50,7 +56,8 @@ class BlockModelMixin:
     def _page_blocks(self):
         inner = Accordion(exclusive=True, sub=True)
         inner.addItem(self._bm_page_grid(), "Grid Definition")
-        inner.addItem(self._bm_page_assign(), "Assign & Estimate")
+        inner.addItem(self._bm_page_assign(), "Assign & Clip")
+        inner.addItem(self._bm_page_estimate(), "Grade Estimation")
         inner.addItem(self._bm_page_display(), "Display & Filter")
         inner.addItem(self._bm_page_summary(), "Summary & Export")
         return inner
@@ -101,16 +108,44 @@ class BlockModelMixin:
         fill_combo(self.bm_geo_src, [GEO_NONE, GEO_RBF])
         self.bm_sub = self._reg("bm.sub", QComboBox())
         fill_combo(self.bm_sub, ["1x1x1 (Centroid)", "2x2x2", "3x3x3"])
+        self.bm_autorepair = self._reg("bm.autorepair", QCheckBox("Repair meshes before the calculation"))
+        self.bm_autorepair.setChecked(True)
+        self.bm_autorepair.setToolTip("An open or damaged mesh gives wrong inside / outside results. A repaired copy "
+                                      "(holes closed, degenerate triangles removed) is used for the calculation; "
+                                      "the mesh in the scene stays as it is. Check Mesh (Wireframing) shows the details.")
         f.addRow(QLabel("Geological domain"))
         f.addRow("Source", self.bm_geo_src)
         f.addRow("Sub-sampling", self.bm_sub)
+        f.addRow(self.bm_autorepair)
         f.addRow(self._btn("Assign Geology", self.on_bm_assign_geology,
                            "Lithology from the RBF model, or the domain of a closed mesh (wireframe, shell)"))
-        f.addRow(QLabel("Grade estimation (IDW)"))
+        f.addRow(QLabel("Clip blocks by a mesh or surface"))
+        self.bm_clip_src = QComboBox()
+        self.bm_clip_mode = self._reg("bm.clipmode", QComboBox())
+        fill_combo(self.bm_clip_mode, CLIP_MODES)
+        f.addRow("Mesh / surface", self.bm_clip_src)
+        f.addRow("Mode", self.bm_clip_mode)
+        f.addRow(self._btn("Clip Blocks", self.on_bm_clip,
+                           "Keeps or removes blocks by a closed mesh (vein, lens, pit) or by the side of a surface. "
+                           "Uses the sub-sampling above; partly inside blocks keep their share of the volume."))
+        return w
+
+    def _bm_page_estimate(self):
+        w = QWidget()
+        f = QFormLayout(w)
         self.bm_assay = self._reg("bm.assay", FieldCombo(self.assay_layer, "assay", numeric_only=True))
+        self.bm_more = QListWidget()
+        self.bm_more.setMaximumHeight(70)
+        self.bm_more.setToolTip("Tick more assay fields (other elements): they are estimated with the same settings")
+        self.assay_layer.currentIndexChanged.connect(lambda _=0: self._bm_fill_more())
+        self.bm_assay.currentIndexChanged.connect(lambda _=0: self._bm_fill_more())
+        self.bm_use_comp = self._reg("bm.usecomp", QCheckBox("Use composites (Drillholes > Compositing)"))
         self.bm_cut = self._reg("bm.cut", make_spin(0, 1e12, 10000.0))
         self.bm_cut_mode = self._reg("bm.cutmode", QComboBox())
         fill_combo(self.bm_cut_mode, ["cap", "exclude"])
+        self.bm_method = self._reg("bm.method", QComboBox())
+        fill_combo(self.bm_method, list(METHODS))
+        self.bm_method.currentIndexChanged.connect(lambda _=0: self._bm_method_changed())
         self.bm_power = self._reg("bm.power", make_spin(0.1, 10.0, 2.0, 2, 0.5))
         self.bm_radius = self._reg("bm.radius", make_spin(0.001, 1e9, 50.0, 2, 10.0))
         self.bm_min = self._reg("bm.min", QSpinBox())
@@ -122,17 +157,81 @@ class BlockModelMixin:
         self.bm_restrict = self._reg("bm.restrict", QCheckBox("Restrict estimation by domain"))
         self.bm_density = self._reg("bm.density", make_spin(0.01, 100.0, 2.7, 3, 0.1))
         f.addRow("Assay Field", self.bm_assay)
+        f.addRow("More fields", self.bm_more)
+        f.addRow(self.bm_use_comp)
         f.addRow("Top Cut", self.bm_cut)
         f.addRow("Top Cut mode", self.bm_cut_mode)
+        f.addRow("Method", self.bm_method)
         f.addRow("IDW Power", self.bm_power)
-        f.addRow("Search Radius", self.bm_radius)
+        f.addRow("Search Radius (major range)", self.bm_radius)
         f.addRow("Min Samples", self.bm_min)
         f.addRow("Max Samples", self.bm_max)
+        # search ellipsoid
+        self.bm_aniso = self._reg("bm.aniso", QCheckBox("Anisotropic search ellipsoid"))
+        self.bm_aniso.setToolTip("The major axis lies in the plane of the vein / lens (strike azimuth, dip); pitch turns it "
+                                 "inside that plane (0 = along strike). The ratios shorten the other two axes.")
+        self.bm_az = self._reg("bm.az", make_spin(0.0, 360.0, 0.0, 1, 5.0))
+        self.bm_dip = self._reg("bm.dip", make_spin(0.0, 90.0, 0.0, 1, 5.0))
+        self.bm_pitch = self._reg("bm.pitch", make_spin(-90.0, 90.0, 0.0, 1, 5.0))
+        self.bm_rint = self._reg("bm.rint", make_spin(0.01, 10.0, 1.0, 2, 0.1))
+        self.bm_rmin = self._reg("bm.rmin", make_spin(0.01, 10.0, 1.0, 2, 0.1))
+        self.bm_rint.setToolTip("Intermediate range / major range")
+        self.bm_rmin.setToolTip("Minor range (across the plane) / major range")
+        f.addRow(self.bm_aniso)
+        f.addRow("Strike azimuth", self.bm_az)
+        f.addRow("Dip", self.bm_dip)
+        f.addRow("Pitch (plunge in plane)", self.bm_pitch)
+        f.addRow("Intermediate ratio", self.bm_rint)
+        f.addRow("Minor ratio", self.bm_rmin)
+        self.bm_aniso.toggled.connect(lambda _=False: self._bm_method_changed())
+        # variogram for kriging
+        f.addRow(QLabel("Variogram (Ordinary Kriging)"))
+        self.bm_vg_kind = self._reg("bm.vgkind", QComboBox())
+        fill_combo(self.bm_vg_kind, ["spherical", "exponential", "gaussian"])
+        self.bm_vg_nug = self._reg("bm.vgnug", make_spin(0.0, 1e12, 0.0, 4, 0.1))
+        self.bm_vg_sill = self._reg("bm.vgsill", make_spin(0.0, 1e12, 1.0, 4, 0.1))
+        self.bm_vg_range = self._reg("bm.vgrange", make_spin(0.001, 1e9, 50.0, 2, 10.0))
+        f.addRow("Model", self.bm_vg_kind)
+        f.addRow("Nugget", self.bm_vg_nug)
+        f.addRow("Sill (partial)", self.bm_vg_sill)
+        f.addRow("Range", self.bm_vg_range)
+        f.addRow(self._btn("Suggest from Data", self.on_vario_suggest,
+                           "Computes the experimental variogram of the loaded assays and fills nugget, sill and range "
+                           "(a rough start - check it in Charts > Variogram)"))
         f.addRow(self.bm_restrict)
         f.addRow("Default Density (t/m3)", self.bm_density)
         f.addRow(self._btn("Estimate Grade", self.on_bm_estimate,
                            "Runs in the background and can be cancelled"))
+        self._bm_method_changed()
         return w
+
+    def _bm_method_changed(self):
+        method = ctext(self.bm_method)
+        idw, krig = method == "IDW", method == "Ordinary Kriging"
+        self.bm_power.setEnabled(idw)
+        self.bm_min.setEnabled(method != "Nearest Neighbour")
+        self.bm_max.setEnabled(method != "Nearest Neighbour")
+        for wdg in (self.bm_vg_kind, self.bm_vg_nug, self.bm_vg_sill, self.bm_vg_range):
+            wdg.setEnabled(krig)
+        on = self.bm_aniso.isChecked()
+        for wdg in (self.bm_az, self.bm_dip, self.bm_pitch, self.bm_rint, self.bm_rmin):
+            wdg.setEnabled(on)
+
+    def _bm_fill_more(self):
+        """The list of extra numeric assay fields (everything except the id, from, to and the main field)."""
+        layer = self.assay_layer.layer()
+        keep = {self.bm_more.item(i).text() for i in range(self.bm_more.count())
+                if self.bm_more.item(i).checkState() == Qt.CheckState.Checked}
+        self.bm_more.clear()
+        if layer is None or not hasattr(layer, "fields"):
+            return
+        skip = {self.a_id.field_name(), self.a_from.field_name(), self.a_to.field_name(), self.bm_assay.field_name()}
+        for fld in layer.fields():
+            if fld.isNumeric() and fld.name() not in skip:
+                it = QListWidgetItem(fld.name())
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Checked if fld.name() in keep else Qt.CheckState.Unchecked)
+                self.bm_more.addItem(it)
 
     def _bm_page_display(self):
         w = QWidget()
@@ -178,13 +277,21 @@ class BlockModelMixin:
         self.bm_sum_field = QComboBox()
         self.bm_cutoffs = self._reg("bm.cutoffs", QLineEdit("0, 0.5, 1"))
         self.bm_cutoffs.setMaxLength(200)
-        self.bm_cutoffs.setToolTip("Comma-separated grade cut-offs; empty = no cut-off")
+        self.bm_cutoffs.setToolTip("Comma-separated grade cut-offs (also used by Compare Grades); empty = no cut-off")
+        self.bm_cmp_list = QListWidget()
+        self.bm_cmp_list.setMaximumHeight(90)
+        self.bm_cmp_list.setToolTip("Tick the grade attributes to compare (elements, or the same element estimated by "
+                                    "IDW / nearest neighbour / kriging)")
         self.bm_export_active = self._reg("bm.exportactive", QCheckBox("Active blocks only"))
         self.bm_export_active.setChecked(True)
         f.addRow("Group By", self.bm_sum_group)
         f.addRow("Grade Attribute", self.bm_sum_field)
         f.addRow("Cut-offs", self.bm_cutoffs)
         f.addRow(self._btn("Resource Summary", self.on_bm_summary))
+        f.addRow("Compare attributes", self.bm_cmp_list)
+        f.addRow(self._btn("Compare Grades", self.on_bm_compare,
+                           "Side-by-side tonnage, mean grade and metal of the ticked attributes for the Group By and "
+                           "Cut-offs above"))
         f.addRow(self.bm_export_active)
         f.addRow(self._btn("View Block Table", self.on_bm_view_table))
         f.addRow(self._btn("Export CSV", self.on_bm_export))
@@ -302,12 +409,16 @@ class BlockModelMixin:
     def _bm_refresh_sources(self):
         """Fills the geology source combo with the closed-mesh objects that are currently in the 3D scene."""
         keep = ctext(self.bm_geo_src)
-        names = [GEO_NONE, GEO_RBF] + [o.name for o in self.viewer.objects if o.tris and o.group in MESH_GROUPS]
+        meshes = [o.name for o in self.viewer.objects if o.tris and o.group in MESH_GROUPS]
         self.bm_geo_src.blockSignals(True)
-        fill_combo(self.bm_geo_src, names)
+        fill_combo(self.bm_geo_src, [GEO_NONE, GEO_RBF] + [Raw(n) for n in meshes])
         i = find_value(self.bm_geo_src, keep)
         self.bm_geo_src.setCurrentIndex(i if i >= 0 else 0)
         self.bm_geo_src.blockSignals(False)
+        keep_clip = ctext(self.bm_clip_src)
+        fill_combo(self.bm_clip_src, [Raw(n) for n in meshes])
+        j = find_value(self.bm_clip_src, keep_clip)
+        self.bm_clip_src.setCurrentIndex(j if j >= 0 else 0)
 
     @guard
     def on_bm_assign_geology(self):
@@ -322,12 +433,14 @@ class BlockModelMixin:
             if len(order) < 2:
                 raise UserError("The chronology contains fewer than two lithologies.")
             res, smooth = ctext(self.res_combo), self.smooth_combo.currentData()
+            controls = self._interp_controls(order)
 
             def work(progress, cancelled):
                 b = d.bounds()
                 diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
                 samples = d.sample_geology(max(0.5, diag / 150.0), allowed=set(order))
-                clf = modelling.StratigraphicClassifier(samples, order, b, res, smooth, cancelled=cancelled)
+                clf = modelling.StratigraphicClassifier(samples, order, b, res, smooth, cancelled=cancelled,
+                                                        controls=controls)
                 pts, owners = bm.sub_points(model, sub)
                 labels = clf.classify(pts, progress=progress, cancelled=cancelled)
                 bm.assign_dominant(model, "lithology", labels, owners)
@@ -340,41 +453,76 @@ class BlockModelMixin:
         if obj is None:
             raise UserError("The mesh '%s' is no longer in the 3D scene." % src)
         verts, tris, name = obj.verts, obj.tris, obj.name
+        auto = self.bm_autorepair.isChecked()
 
         def work_mesh(progress, cancelled):
+            v, t, report, info = modelling.prepare_for_inside(verts, tris, auto)
             pts, owners = bm.sub_points(model, sub)
-            inside = meshquery.points_in_mesh(pts, verts, tris, progress=progress, cancelled=cancelled)
-            return bm.assign_inside(model, "domain", name, inside, owners)
+            inside = meshquery.points_in_mesh(pts, v, t, progress=progress, cancelled=cancelled)
+            return bm.assign_inside(model, "domain", name, inside, owners), report, info
 
-        self._run("Assigning domain to blocks", work_mesh, lambda n: self._bm_after_geology(
-            "Domain '%s': %s blocks inside (open meshes give unreliable results)." % (name, format(n, ","))))
+        def done_mesh(res):
+            n, report, info = res
+            self._mesh_check_messages(name, report, info)
+            self._bm_after_geology("Domain '%s': %s blocks inside." % (name, format(n, ",")))
+
+        self._run("Assigning domain to blocks", work_mesh, done_mesh)
 
     def _bm_after_geology(self, text):
         self._bm_refresh_attr_combos()
         self.msg(text, "Success")
         self._update_block_display()
 
-    # ------------------------------------------------------------ grade estimation
+    # ------------------------------------------------------------ clipping
     @guard
-    def on_bm_estimate(self):
+    def on_bm_clip(self):
         model = self._bm_require_model()
-        d = self._require_drill()
-        assay = self._need(self.assay_layer.layer(), "Assay")
-        field = self._field(self.bm_assay, "Assay Field")
-        rows = self._read(assay, [self._field(self.a_id, "Assay HoleID"), self._field(self.a_from, "Assay From"),
-                                  self._field(self.a_to, "Assay To"), field])
+        src, mode = ctext(self.bm_clip_src), ctext(self.bm_clip_mode)
+        obj = next((o for o in self.viewer.objects if o.name == src and o.tris), None)
+        if obj is None:
+            raise UserError("Choose a mesh or surface from the 3D scene (import a wireframe or build a body first).")
+        sub = self.bm_sub.currentIndex() + 1
+        verts, tris, name = obj.verts, obj.tris, obj.name
+        surface = "surface" in mode
+        keep_selected = mode in ("Keep inside mesh", "Keep below surface", "Keep above surface")
+        below = mode == "Keep below surface"
+        auto = self.bm_autorepair.isChecked()
+
+        def work(progress, cancelled):
+            report = info = None
+            pts, owners = bm.sub_points(model, sub)
+            if surface:
+                heights = meshquery.surface_heights(pts, verts, tris, progress=progress, cancelled=cancelled)
+                chosen = [h is not None and (p[2] <= h if below else p[2] >= h) for p, h in zip(pts, heights)]
+            else:
+                v, t, report, info = modelling.prepare_for_inside(verts, tris, auto)
+                chosen = meshquery.points_in_mesh(pts, v, t, progress=progress, cancelled=cancelled)
+            return bm.clip_blocks(model, chosen, owners, keep_selected), report, info
+
+        def done(res):
+            (removed, kept), report, info = res
+            if report is not None:
+                self._mesh_check_messages(name, report, info)
+            self._bm_after_geology("Clipped by '%s': %s blocks removed, %s kept." % (name, format(removed, ","),
+                                                                                       format(kept, ",")))
+
+        self._run("Clipping blocks", work, done)
+
+    # ------------------------------------------------------------ grade estimation
+    def _bm_job_samples(self, d, rows, cut, mode, composite):
+        """Samples [(x, y, z, value, lithology)] of one assay field (composited when composite is not None)."""
         tmp = DrillholeData()
         tmp.load_assays(rows)
         if not tmp.assays:
-            raise UserError("Estimate Grade: field %s has no valid numeric intervals." % field)
-        for w in tmp.warnings[:3]:
-            QgsMessageLog.logMessage(w, LOG_TAG, lvl("Warning"))
-        cut, mode = self.bm_cut.value(), ctext(self.bm_cut_mode)
-        if self.bm_max.value() < self.bm_min.value():
-            raise UserError("Max Samples must not be smaller than Min Samples.")
+            return None, tmp.warnings
+        intervals = tmp.assays
+        if composite is not None:
+            intervals, info = composite_intervals(intervals, **composite)
+            tmp.warnings.append("Compositing: %d intervals -> %d composites of %g m" % (
+                info["in"], info["out"], composite["length"]))
         lookup = d.lithology_lookup()
         samples = []
-        for hid, f_, t_, v in tmp.assays:
+        for hid, f_, t_, v in intervals:
             traj = d.trajectories.get(hid)
             if traj is None:
                 continue
@@ -384,50 +532,111 @@ class BlockModelMixin:
             x, y, z = traj.position_at(mid)
             lith = DrillholeData.lookup_at(lookup[hid], mid) if hid in lookup else None
             samples.append((x, y, z, min(v, cut) if mode == "cap" else v, lith or ""))
-        if not samples:
-            raise UserError("No assay samples are left after the top cut / missing trajectories.")
-        attr = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in field) or "grade"
-        if attr in RESERVED or attr.endswith("_n"):
-            attr = "est_" + attr
+        return samples, tmp.warnings
+
+    def _bm_ellipsoid(self):
+        if not self.bm_aniso.isChecked():
+            return None
+        try:
+            return Ellipsoid(self.bm_az.value(), self.bm_dip.value(), self.bm_pitch.value(), self.bm_rint.value(),
+                             self.bm_rmin.value())
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
+
+    def _bm_variogram(self):
+        try:
+            return Variogram(ctext(self.bm_vg_kind), self.bm_vg_nug.value(), self.bm_vg_sill.value(),
+                             self.bm_vg_range.value())
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
+
+    @guard
+    def on_bm_estimate(self):
+        model = self._bm_require_model()
+        d = self._require_drill()
+        assay = self._need(self.assay_layer.layer(), "Assay")
+        first = self._field(self.bm_assay, "Assay Field")
+        fields = [first] + [self.bm_more.item(i).text() for i in range(self.bm_more.count())
+                            if self.bm_more.item(i).checkState() == Qt.CheckState.Checked]
+        cut, mode = self.bm_cut.value(), ctext(self.bm_cut_mode)
+        method = ctext(self.bm_method)
+        if self.bm_max.value() < self.bm_min.value():
+            raise UserError("Max Samples must not be smaller than Min Samples.")
+        composite = self._composite_params() if self.bm_use_comp.isChecked() else None
+        ellipsoid = self._bm_ellipsoid()
+        variogram = self._bm_variogram() if method == "Ordinary Kriging" else None
         restrict = self.bm_restrict.isChecked()
         if restrict and not any(model.attributes.get("lithology", ())):
             raise UserError("Restrict estimation by domain needs a lithology: run Assign Geology first.")
+        jobs = []
+        for field in fields:
+            rows = self._read_tipped(assay, [self._field(self.a_id, "Assay HoleID"),
+                                             self._field(self.a_from, "Assay From"),
+                                             self._field(self.a_to, "Assay To"), field], (False, True, True, True))
+            samples, warns = self._bm_job_samples(d, rows, cut, mode, composite)
+            for w in warns[:3]:
+                QgsMessageLog.logMessage(tr_msg(w), LOG_TAG, lvl("Warning"))
+            if samples is None:
+                raise UserError("Estimate Grade: field %s has no valid numeric intervals." % field)
+            if not samples:
+                raise UserError("No assay samples are left after the top cut / missing trajectories.")
+            attr = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in field) or "grade"
+            attr += METHOD_SUFFIX[method]
+            if attr in RESERVED or attr.endswith("_n"):
+                attr = "est_" + attr
+            jobs.append((attr, samples))
         params = (self.bm_power.value(), self.bm_radius.value(), self.bm_min.value(), self.bm_max.value())
 
         def work(progress, cancelled):
-            return estimation.estimate_idw(model, samples, attr, params[0], params[1], params[2], params[3],
-                                           restrict, "lithology", progress, cancelled)
+            done = []
+            for k, (attr, samples) in enumerate(jobs):
+                def sub_progress(p, k=k):
+                    progress((k + p) / len(jobs))
+                if method == "IDW":
+                    n = estimation.estimate_idw(model, samples, attr, params[0], params[1], params[2], params[3],
+                                                restrict, "lithology", sub_progress, cancelled, ellipsoid)
+                elif method == "Nearest Neighbour":
+                    n = estimation.estimate_nn(model, samples, attr, params[1], restrict, "lithology", sub_progress,
+                                               cancelled, ellipsoid)
+                else:
+                    n = estimation.estimate_ok(model, samples, attr, variogram, params[1], params[2], params[3],
+                                               restrict, "lithology", sub_progress, cancelled, ellipsoid)
+                done.append((attr, n))
+            return done
 
-        self._run("Estimating grade (IDW)", work, lambda n: self._bm_after_estimate(attr, n))
+        self._run("Estimating grade (%s)" % tr(method), work, self._bm_after_estimate)
 
-    def _bm_after_estimate(self, attr, n):
+    def _bm_after_estimate(self, done):
         model = self.block_model
         self._bm_refresh_attr_combos()
-        i = find_value(self.bm_color, attr)
+        i = find_value(self.bm_color, done[0][0])
         if i >= 0:
             self.bm_color.setCurrentIndex(i)
         for note in accel.pop_notes():
             QgsMessageLog.logMessage(note, LOG_TAG, lvl("Warning"))
-        self.msg("Estimated %s of %s active blocks (field %s)." % (format(n, ","), format(model.active_count(), ","),
-                                                                   attr), "Success")
+        for attr, n in done:
+            self.msg("Estimated %s of %s active blocks (field %s)." % (format(n, ","), format(model.active_count(), ","),
+                                                                       attr), "Success")
         self._update_block_display()
 
     # ------------------------------------------------------------ attributes
     def _bm_refresh_attr_combos(self):
         m = self.block_model
+        self._data_schedule()
         if m is None:
             return
         numeric = m.numeric_attributes()
-        shown = [k for k in numeric if not k.endswith("_n")]
+        shown = [k for k in numeric if not k.endswith("_n")]       # grade attributes, _kv and domain fractions too
         keep = ctext(self.bm_color)
         self.bm_color.blockSignals(True)
-        fill_combo(self.bm_color, ["Active", "Lithology", "Domain"] + shown)
+        fill_combo(self.bm_color, ["Active", "Lithology", "Domain"] + [Raw(k) for k in shown])
         i = find_value(self.bm_color, keep)
         self.bm_color.setCurrentIndex(i if i >= 0 else 0)
         self.bm_color.blockSignals(False)
-        for combo in (self.bm_sum_field, self.bs_battr, self.h_battr):
+        self._bm_fill_compare(shown)
+        for combo in (self.bm_sum_field, self.bs_battr, self.h_battr, self.dist_battr):
             cur = ctext(combo)
-            fill_combo(combo, (["(none)"] if combo is self.bm_sum_field else []) + shown)
+            fill_combo(combo, (["(none)"] if combo is self.bm_sum_field else []) + [Raw(k) for k in shown])
             j = find_value(combo, cur)
             combo.setCurrentIndex(j if j >= 0 else 0)
 
@@ -584,19 +793,12 @@ class BlockModelMixin:
         group = {"None": None, "Lithology": "lithology", "Domain": "domain"}[ctext(self.bm_sum_group)]
         if group and not any(m.attributes[group]):
             raise UserError("The %s attribute is empty - run Assign Geology first." % group)
-        text = self.bm_cutoffs.text().strip()
-        cutoffs = None
-        if text:
-            try:
-                cutoffs = [float(x) for x in text.split(",") if x.strip()]
-            except ValueError as exc:
-                raise UserError("Cut-offs must be comma-separated numbers.") from exc
-            if not all(math.isfinite(c) for c in cutoffs):
-                raise UserError("Cut-offs must be finite numbers.")
-            if len(cutoffs) > 50:
-                raise UserError("Use at most 50 cut-offs.")
-            if field is None:
-                raise UserError("Cut-offs need a grade attribute.")
+        try:
+            cutoffs = bm.parse_cutoffs(self.bm_cutoffs.text())
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
+        if cutoffs and field is None:
+            raise UserError("Cut-offs need a grade attribute.")
         rows = bm.compute_resource_summary(m, field, group, cutoffs)
         suffix = tr_msg(", by %s" % group) if group else ""
         self._bm_show_table([tr(h) for h in bm.SUMMARY_COLUMNS], rows,
@@ -647,5 +849,6 @@ class BlockModelMixin:
         path, _ = QFileDialog.getSaveFileName(self, "Export block model", "block_model.csv", "CSV (*.csv)")
         if not path:
             return
-        n = bm.export_csv(m, path, self.bm_export_active.isChecked())
+        with file_errors():
+            n = bm.export_csv(m, path, self.bm_export_active.isChecked())
         self.msg("Exported %s blocks: %s" % (format(n, ","), path), "Success")

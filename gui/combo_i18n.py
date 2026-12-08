@@ -6,12 +6,20 @@ from qgis.PyQt.QtCore import Qt
 from ..core.i18n import tr
 
 EN_ROLE = Qt.ItemDataRole.UserRole.value + 7
+RAW_ROLE = EN_ROLE + 1
+
+
+class Raw(str):
+    """A name that comes from the user's data (a column, an attribute, an object): shown as it is, never translated."""
 
 
 def add_item(combo, english, data=None):
     """Adds an item shown in the active language; its Qt data is `data` (default: the English text)."""
-    combo.addItem(tr(english), english if data is None else data)
-    combo.setItemData(combo.count() - 1, english, EN_ROLE)
+    raw = isinstance(english, Raw)
+    combo.addItem(str(english) if raw else tr(english), str(english) if data is None else data)
+    combo.setItemData(combo.count() - 1, str(english), EN_ROLE)
+    if raw:
+        combo.setItemData(combo.count() - 1, True, RAW_ROLE)
 
 
 def fill_combo(combo, items):
@@ -48,5 +56,5 @@ def select_value(combo, value):
 def retranslate_combo(combo):
     for i in range(combo.count()):
         en = combo.itemData(i, EN_ROLE)
-        if isinstance(en, str):
+        if isinstance(en, str) and not combo.itemData(i, RAW_ROLE):
             combo.setItemText(i, tr(en))

@@ -193,8 +193,8 @@ def _read_ply(path, _progress, cancelled):
     return res
 
 
-def _ply_face(res, idx, nverts):
-    if any(not 0 <= i < nverts for i in idx):
+def _ply_face(res, idx, nverts, bad_vertices):
+    if any(not 0 <= i < nverts or i in bad_vertices for i in idx):
         return False
     for k in range(1, len(idx) - 1):
         _add_triangle(res, idx[0], idx[k], idx[k + 1])
@@ -204,6 +204,7 @@ def _ply_face(res, idx, nverts):
 def _ply_ascii(res, lines, elements, cancelled):
     ln = 0
     bad = 0
+    bad_vertices = set()            # 0-based indices of vertices that could not be parsed
     for name, count, props in elements:
         names = [p[0] for p in props]
         for k in range(count):
@@ -218,21 +219,26 @@ def _ply_ascii(res, lines, elements, cancelled):
                     p = (float(tok[names.index("x")]), float(tok[names.index("y")]), float(tok[names.index("z")]))
                 except (ValueError, IndexError):
                     p = (float("nan"),) * 3
-                res.vertices.append(p if _finite(p) else (0.0, 0.0, 0.0))
+                if not _finite(p):
+                    bad_vertices.add(len(res.vertices))         # placeholder keeps the indices aligned
+                    bad += 1
+                    p = (0.0, 0.0, 0.0)
+                res.vertices.append(p)
             elif name == "face" and tok:
                 try:
                     n = int(tok[0])
                     idx = [int(t) for t in tok[1:1 + n]]
                 except ValueError:
                     idx = []
-                if len(idx) < 3 or not _ply_face(res, idx, len(res.vertices)):
+                if len(idx) < 3 or not _ply_face(res, idx, len(res.vertices), bad_vertices):
                     bad += 1
     if bad:
-        res.warnings.append("%d invalid PLY faces were skipped." % bad)
+        res.warnings.append("%d invalid PLY vertices / faces were skipped." % bad)
 
 
 def _ply_binary(res, data, pos, elements, endian, cancelled):
     bad = 0
+    bad_vertices = set()
     for name, count, props in elements:
         for _name, typ, ctyp in props:
             if typ not in _PLY_TYPES or (ctyp is not None and ctyp not in _PLY_TYPES):
@@ -253,7 +259,11 @@ def _ply_binary(res, data, pos, elements, endian, cancelled):
                     if cancelled and k % 50000 == 0 and cancelled():
                         raise Cancelled()
                     p = (float(rec[ix]), float(rec[iy]), float(rec[iz]))
-                    res.vertices.append(p if _finite(p) else (0.0, 0.0, 0.0))
+                    if not _finite(p):
+                        bad_vertices.add(len(res.vertices))
+                        bad += 1
+                        p = (0.0, 0.0, 0.0)
+                    res.vertices.append(p)
             pos += size * count
         elif name == "face":
             for k in range(count):
@@ -276,9 +286,9 @@ def _ply_binary(res, data, pos, elements, endian, cancelled):
                     pos += n * isize
                     if _pname in ("vertex_indices", "vertex_index"):
                         idx = list(vals)
-                if idx is None or len(idx) < 3 or not _ply_face(res, idx, len(res.vertices)):
+                if idx is None or len(idx) < 3 or not _ply_face(res, idx, len(res.vertices), bad_vertices):
                     bad += 1
         else:
             raise ValueError("Unsupported PLY element %r with list properties." % name)
     if bad:
-        res.warnings.append("%d invalid PLY faces were skipped." % bad)
+        res.warnings.append("%d invalid PLY vertices / faces were skipped." % bad)

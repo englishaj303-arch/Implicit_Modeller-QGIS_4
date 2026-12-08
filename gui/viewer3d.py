@@ -1,9 +1,14 @@
 """Simple software-rendered 3D viewer based on QPainter.
 
-Reason: the plugin must not have external dependencies (no PyVista/VTK/OpenGL). The viewer
-uses the painter's algorithm (triangles sorted by depth) and flat shading;
-while rotating, a simplified version is drawn for smoothness and the full
-quality version after the mouse is released.
+Reason: the plugin must not have external dependencies (no PyVista/VTK/OpenGL).
+While rotating, a fast version is drawn with the painter's algorithm (triangles sorted by depth, flat shading).
+The full quality image (after the mouse is released, and the exported image) is rendered by the software Z-buffer
+of core/zbuffer.py when NumPy is available: exact depth per pixel, so intersecting bodies, boreholes inside
+surfaces and sections show correct contacts; translucent surfaces are blended in exact depth order. Without NumPy
+(or for a scene that is too large) the painter's algorithm is used for the full image as well.
+
+Interactive X / Y / Z clipping planes cut the triangles (and lines) so that the inside of closed bodies can be
+inspected; camera positions can be saved and restored (bookmarks) and the view exported as an image.
 """
 import math
 
@@ -11,15 +16,19 @@ from qgis.PyQt.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QImage, QLinearGradient, QPainter, QPen, QPolygonF
 from qgis.PyQt.QtWidgets import QWidget
 
+from ..core import accel, viewstate, zbuffer
 from ..core.i18n import tr, tr_msg
 from ..core.util import fmt_num, ramp_color
 
 FOV = math.radians(40.0)
+DEPTH_MODES = ("painter", "zbuffer", "zbuffer2x")           # painter's algorithm, Z-buffer, Z-buffer with 2x2 smoothing
+CUT_OUTLINE_COLOR = (230, 50, 50)
+MAX_ZBUFFER_PIXELS = 12000000           # image pixels (x4 with smoothing) the Z-buffer is used for
 
 
 class SceneObject:
     def __init__(self, name, group, verts=None, tris=None, segs=None, color=(160, 160, 160),
-                 opacity=1.0, pickable=False, seg_width=3.0, lod=None, tri_colors=None):
+                 opacity=1.0, pickable=False, seg_width=3.0, lod=None, tri_colors=None, smooth=False):
         self.name = name
         self.group = group
         self.verts = verts or []
@@ -34,6 +43,9 @@ class SceneObject:
         self.lod = lod                  # optional coarse mesh (verts, tris) used while rotating
         self.tri_colors = tri_colors    # optional per-triangle colours (block models)
         self._lod_normals = None
+        self.smooth = smooth            # smooth (Gouraud) shading in the Z-buffer image: bodies from isosurfaces
+        self._np = None                 # cached NumPy arrays for the Z-buffer (see Viewer3D._np_geometry)
+        self._drop_invalid_triangles()
         pts = list(self.verts)
         for a, b, _ in self.segs:
             pts.append(a)
@@ -44,6 +56,17 @@ class SceneObject:
                            min(p[2] for p in pts), max(p[2] for p in pts))
         else:
             self.bounds = None
+
+    def _drop_invalid_triangles(self):
+        """Triangles that point outside the vertex list (damaged external data) are removed, so drawing and the
+        normals cannot raise IndexError. The check itself is a fast min / max over the index lists."""
+        n = len(self.verts)
+        if not self.tris or (min(map(min, self.tris)) >= 0 and max(map(max, self.tris)) < n):
+            return
+        keep = [i for i, (a, b, c) in enumerate(self.tris) if 0 <= a < n and 0 <= b < n and 0 <= c < n]
+        if self.tri_colors is not None and len(self.tri_colors) == len(self.tris):
+            self.tri_colors = [self.tri_colors[i] for i in keep]
+        self.tris = [self.tris[i] for i in keep]
 
     def mesh(self, fast):
         """(verts, tris, normals) to draw: the coarse LOD in fast mode when available."""
@@ -101,6 +124,10 @@ class Viewer3D(QWidget):
         self._cache = None
         self._digit = None
         self._brush_cache = {}
+        self.depth_mode = "zbuffer"
+        self.cut_outline = True
+        self.clip = [{"enabled": False, "frac": 0.5, "keep_high": True} for _ in range(3)]   # X, Y, Z planes
+        self._zfail = None              # last reason why the Z-buffer was not used (shown once)
         self._settle = QTimer(self)
         self._settle.setSingleShot(True)
         self._settle.setInterval(140)
@@ -147,6 +174,73 @@ class Viewer3D(QWidget):
             return None
         return (min(b[0] for b in bs), max(b[1] for b in bs), min(b[2] for b in bs),
                 max(b[3] for b in bs), min(b[4] for b in bs), max(b[5] for b in bs))
+
+    # ------------------------------------------------------------ depth mode, clipping planes, camera bookmarks
+    def set_depth_mode(self, mode):
+        if mode in DEPTH_MODES and mode != self.depth_mode:
+            self.depth_mode = mode
+            self._zfail = None
+            self._invalidate()
+
+    def set_clip(self, axis, enabled=None, frac=None, keep_high=None):
+        """Clipping plane of one axis (0 = X, 1 = Y, 2 = Z): enabled, position as a fraction 0..1 of the scene
+        extent, and which side is kept (keep_high: the side with larger coordinates)."""
+        c = self.clip[axis]
+        if enabled is not None:
+            c["enabled"] = bool(enabled)
+        if frac is not None and math.isfinite(frac):
+            c["frac"] = min(1.0, max(0.0, float(frac)))
+        if keep_high is not None:
+            c["keep_high"] = bool(keep_high)
+        self._invalidate()
+
+    def set_cut_outline(self, on):
+        self.cut_outline = bool(on)
+        self._invalidate()
+
+    def clip_values(self):
+        """World coordinate of every clipping plane (None while the scene is empty)."""
+        b = self.scene_bounds()
+        if b is None:
+            return [None, None, None]
+        return [b[2 * a] + self.clip[a]["frac"] * (b[2 * a + 1] - b[2 * a]) for a in range(3)]
+
+    def _clip_planes(self):
+        """[(normal, offset, emit_cut)] of the enabled planes; a point p is kept when normal . p - offset >= 0."""
+        values = self.clip_values()
+        planes = []
+        for axis, c in enumerate(self.clip):
+            if not c["enabled"] or values[axis] is None:
+                continue
+            n = [0.0, 0.0, 0.0]
+            n[axis] = 1.0 if c["keep_high"] else -1.0
+            planes.append((tuple(n), values[axis] if c["keep_high"] else -values[axis], self.cut_outline))
+        return planes
+
+    def camera_state(self):
+        """Everything that defines the view (camera and clipping planes) as plain JSON-able data."""
+        return {"yaw": self.yaw, "pitch": self.pitch, "dist": self.dist, "target": list(self.target),
+                "clip": [dict(c) for c in self.clip]}
+
+    def set_camera_state(self, state):
+        """Restores camera_state(); raises ValueError for damaged data."""
+        st = viewstate.clean_state(state)
+        self.yaw, self.pitch, self.dist, self.target = st["yaw"], st["pitch"], st["dist"], st["target"]
+        for axis, c in enumerate(st["clip"]):
+            self.set_clip(axis, c["enabled"], c["frac"], c["keep_high"])
+        self._invalidate()
+
+    def render_image(self, scale=1, transparent=False):
+        """The current view as a QImage `scale` times larger than the widget (full quality, with axes and legend)."""
+        scale = max(1, min(8, int(scale)))
+        img = self._full_render(scale, transparent)
+        p = QPainter(img)
+        p.scale(scale, scale)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._draw_triad(p, self._basis())
+        self._draw_legend(p)
+        p.end()
+        return img
 
     # ------------------------------------------------------------ kamera
     def fit(self):
@@ -221,6 +315,16 @@ class Viewer3D(QWidget):
             self._brush_cache[key] = v
         return v
 
+    @staticmethod
+    def _point_kept(p, planes):
+        return all(n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - off >= 0 for n, off, _ in planes)
+
+    def _kept_vertices(self, verts, planes):
+        """Per vertex: is it on the kept side of every clipping plane (None when nothing is clipped)."""
+        if not planes:
+            return None
+        return [self._point_kept(v, planes) for v in verts]
+
     def _render_scene(self, painter, fast):
         B = self._basis()
         items = []
@@ -232,6 +336,7 @@ class Viewer3D(QWidget):
         # so the skipped neighbours do not leave transparent holes while rotating
         edge = min(6.0, 0.6 + 1.2 * (stride - 1)) if stride > 1 else 0.6
         w, h = B.w, B.h
+        planes = self._clip_planes()
         for o in self.objects:
             if not o.visible:
                 continue
@@ -239,6 +344,7 @@ class Viewer3D(QWidget):
                 verts, tris, ns = o.mesh(fast)
                 tc = o.tri_colors if (o.tri_colors is not None and len(o.tri_colors) == len(tris)) else None
                 P = self._project(verts, B)
+                kept = self._kept_vertices(verts, planes)
                 rgb = tuple(o.color)
                 al = o.opacity
                 for t in range(0, len(tris), stride):
@@ -246,6 +352,8 @@ class Viewer3D(QWidget):
                     pa, pb, pc = P[a], P[b], P[c]
                     if pa is None or pb is None or pc is None:
                         continue
+                    if kept is not None and not (kept[a] or kept[b] or kept[c]):
+                        continue                    # (approximate: the painter's version drops whole triangles)
                     if ((pa[0] < 0 and pb[0] < 0 and pc[0] < 0) or (pa[0] > w and pb[0] > w and pc[0] > w) or
                             (pa[1] < 0 and pb[1] < 0 and pc[1] < 0) or (pa[1] > h and pb[1] > h and pc[1] > h)):
                         continue
@@ -264,6 +372,8 @@ class Viewer3D(QWidget):
                     pa, pb = P[2 * s], P[2 * s + 1]
                     if pa is None or pb is None:
                         continue
+                    if planes and not (self._point_kept(flat[2 * s], planes) or self._point_kept(flat[2 * s + 1], planes)):
+                        continue
                     items.append(((pa[2] + pb[2]) / 2.0, 1, (pa[0], pa[1], pb[0], pb[1]), tuple(rgb), 15, 1.0, wd))
         items.sort(key=lambda it: -it[0])
         for _depth, kind, c, rgb, lvl, al, wd in items:
@@ -277,6 +387,104 @@ class Viewer3D(QWidget):
                 painter.setPen(pen)
                 painter.drawLine(QPointF(c[0], c[1]), QPointF(c[2], c[3]))
         return B
+
+    def _np_geometry(self, o):
+        """NumPy arrays of an object (vertices, triangles, per-triangle colours, segments); cached on the object."""
+        np = accel.np_or_none()
+        key = (len(o.verts), len(o.tris), len(o.segs), len(o.tri_colors) if o.tri_colors is not None else -1)
+        c = o._np
+        if c is None or c["key"] != key:
+            c = {"key": key,
+                 "V": np.asarray(o.verts, dtype=float).reshape(-1, 3),
+                 "T": np.asarray(o.tris, dtype=np.int64).reshape(-1, 3),
+                 "tc": np.asarray(o.tri_colors, dtype=float).reshape(-1, 3)
+                 if o.tri_colors is not None and len(o.tri_colors) == len(o.tris) and o.tris else None,
+                 "N": self._numpy_vertex_normals(np, o) if o.smooth and o.tris else None,
+                 "S": np.asarray([(a, b) for a, b, _ in o.segs], dtype=float).reshape(-1, 2, 3),
+                 "SC": np.asarray([col for _, _, col in o.segs], dtype=float).reshape(-1, 3)}
+            o._np = c
+        return c
+
+    @staticmethod
+    def _numpy_vertex_normals(np, o):
+        """Area weighted vertex normals (unit length) of an object, for smooth shading."""
+        V = np.asarray(o.verts, dtype=float).reshape(-1, 3)
+        T = np.asarray(o.tris, dtype=np.int64).reshape(-1, 3)
+        fn = np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]])          # length = 2 x area
+        acc = np.zeros_like(V)
+        for k in range(3):
+            np.add.at(acc, T[:, k], fn)
+        ln = np.sqrt((acc * acc).sum(axis=1))
+        ln[ln == 0] = 1.0
+        return acc / ln[:, None]
+
+    def _zbuffer_image(self, B, scale):
+        """The scene rendered by the software Z-buffer as a QImage the size of the target (premultiplied RGBA).
+
+        Raises zbuffer.ZBufferUnavailable when NumPy is missing or the scene is too large."""
+        np = accel.np_or_none()
+        if np is None:
+            raise zbuffer.ZBufferUnavailable("NumPy is not available.")
+        cam = {"pos": B.pos, "fwd": B.fwd, "right": B.right, "up": B.up, "cx": B.cx * scale, "cy": B.cy * scale,
+               "f": B.f * scale}
+        user_planes = self._clip_planes()
+        planes = user_planes + [zbuffer.near_plane(cam, B.near)]
+        tri_parts, rgb_parts, alpha_parts, smooth_parts, seg_parts, seg_rgb, seg_w = [], [], [], [], [], [], []
+        total = 0
+        for o in self.objects:
+            if not o.visible:
+                continue
+            g = self._np_geometry(o)
+            if g["T"].shape[0]:
+                total += g["T"].shape[0]
+                if total > zbuffer.MAX_PRIMITIVES:
+                    raise zbuffer.ZBufferUnavailable("The scene has too many triangles / lines for the Z-buffer.")
+                n = g["T"].shape[0]
+                corners = g["V"][g["T"]]
+                normals = g["N"][g["T"]] if g["N"] is not None else np.zeros_like(corners)
+                tri_parts.append(np.concatenate([corners, normals], axis=2))       # x y z + normal, cut together
+                smooth_parts.append(np.full(n, g["N"] is not None))
+                rgb_parts.append(g["tc"] if g["tc"] is not None else np.tile(np.asarray(o.color, dtype=float), (n, 1)))
+                alpha_parts.append(np.full(n, float(o.opacity)))
+            if g["S"].shape[0]:
+                total += 2 * g["S"].shape[0]
+                if total > zbuffer.MAX_PRIMITIVES:
+                    raise zbuffer.ZBufferUnavailable("The scene has too many triangles / lines for the Z-buffer.")
+                seg_parts.append(g["S"])
+                seg_rgb.append(g["SC"])
+                seg_w.append(np.full(g["S"].shape[0], float(o.seg_width)))
+        tris = np.concatenate(tri_parts) if tri_parts else np.zeros((0, 3, 6))
+        rgb = np.concatenate(rgb_parts) if rgb_parts else np.zeros((0, 3))
+        alpha = np.concatenate(alpha_parts) if alpha_parts else np.zeros(0)
+        smooth = np.concatenate(smooth_parts) if smooth_parts else np.zeros(0, dtype=bool)
+        tris, ids, cuts = zbuffer.clip_triangles(tris, np.arange(tris.shape[0]), planes)
+        if not tris.shape[0]:
+            tri_rgba = np.zeros((0, 4))
+        elif smooth.any():                                       # Gouraud shading: a colour for every vertex
+            tri_rgba = zbuffer.shade_smooth(tris, rgb[ids], alpha[ids], B.fwd, smooth[ids])
+        else:
+            tri_rgba = zbuffer.shade(tris[:, :, :3], rgb[ids], alpha[ids], B.fwd)
+        tris = tris[:, :, :3]
+        if seg_parts:
+            segs = np.concatenate(seg_parts)
+            segs, sid = zbuffer.clip_segments(segs, planes)
+            colors = np.concatenate(seg_rgb)[sid] / 255.0
+            widths = np.concatenate(seg_w)[sid]
+        else:
+            segs, colors, widths = np.zeros((0, 2, 3)), np.zeros((0, 3)), np.zeros(0)
+        if cuts.shape[0]:                                        # outline where a clipping plane cuts a surface
+            cuts, _ = zbuffer.clip_segments(cuts, [pl for pl in planes if not pl[2]])
+            segs = np.concatenate([segs, cuts])
+            colors = np.concatenate([colors, np.tile(np.asarray(CUT_OUTLINE_COLOR, dtype=float) / 255.0, (len(cuts), 1))])
+            widths = np.concatenate([widths, np.full(len(cuts), 2.0)])
+        seg_rgba = np.concatenate([colors, np.ones((len(colors), 1))], axis=1)
+        w, h = max(1, int(round(B.w * scale))), max(1, int(round(B.h * scale)))
+        if w * h > MAX_ZBUFFER_PIXELS:
+            raise zbuffer.ZBufferUnavailable("The image is too large for the Z-buffer.")
+        ssaa = 2 if self.depth_mode == "zbuffer2x" and w * h * 4 <= MAX_ZBUFFER_PIXELS else 1   # smoothing needs 4x
+        img = zbuffer.rasterize(w, h, tris, tri_rgba, segs, seg_rgba, widths, cam, ssaa=ssaa)
+        arr = zbuffer.to_rgba8(img)
+        return QImage(arr.tobytes(), w, h, 4 * w, QImage.Format.Format_RGBA8888_Premultiplied).copy()
 
     def _draw_bbox(self, painter, B):
         b = self.scene_bounds()
@@ -301,17 +509,43 @@ class Viewer3D(QWidget):
         label(1, 3, "Y: %.1f … %.1f" % (y0, y1))
         label(0, 4, "Z: %.1f … %.1f" % (z0, z1))
 
-    def _full_render(self):
-        img = QImage(max(1, self.width()), max(1, self.height()), QImage.Format.Format_ARGB32_Premultiplied)
+    def _full_render(self, scale=1, transparent=False):
+        w, h = max(1, self.width()), max(1, self.height())
+        img = QImage(w * scale, h * scale, QImage.Format.Format_ARGB32_Premultiplied)
+        if transparent:
+            img.fill(0)
         p = QPainter(img)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        self._paint_background(p)
+        p.scale(scale, scale)
+        if not transparent:
+            self._paint_background(p)
         B = self._basis()
         self._draw_bbox(p, B)
-        self._render_scene(p, fast=False)
+        drawn = False
+        if self.depth_mode != "painter":
+            try:
+                zimg = self._zbuffer_image(B, scale)
+                p.save()
+                p.resetTransform()
+                p.drawImage(0, 0, zimg)
+                p.restore()
+                drawn = True
+                self._zfail = None
+            except zbuffer.ZBufferUnavailable as exc:
+                self._note_zfail(str(exc))
+            except Exception as exc:  # noqa: BLE001 - any failure of the NumPy path: draw with the painter instead
+                self._note_zfail("Z-buffer failed (%s)" % exc)
+        if not drawn:
+            self._render_scene(p, fast=False)
         self._draw_labels(p, B)
         p.end()
         return img
+
+    def _note_zfail(self, reason):
+        """The painter's algorithm is used instead of the Z-buffer; tell the user once per reason."""
+        if reason != self._zfail:
+            self._zfail = reason
+            self.statusMessage.emit(tr_msg("Z-buffer not used: %s The painter's algorithm is used instead." % reason))
 
     def _paint_background(self, p):
         top = QColor(self.bg)

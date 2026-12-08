@@ -2,9 +2,9 @@
 name=Implicit Modeller
 qgisMinimumVersion=4.0
 qgisMaximumVersion=4.99
-description=Drillholes, sections, implicit 3D geological modelling and basic statistics directly in QGIS (no required dependencies).
-about=Reconstruction of a plugin from a video demonstration. Topography (DEM, point cloud or point table), digitised sections, 3D drillhole visualisation, DXF wireframe import, automatic implicit geological modelling (RBF), grade shells, block models with IDW grade estimation and basic charts. Uses only Python and Qt shipped with QGIS; NumPy (shipped with QGIS) is used optionally for speed.  Plugin appearance is based on never published Implicit Modeller by Mining Geologist, code is my work (Not all functions are not fully tested yet!).
-version=0.6.2
+description=Drillholes, sections, implicit 3D geological modelling and basic statistics directly in QGIS (no required dependencies).Plugin appearance is based on never published Implicit Modeller by Mining Geologist, code is my work (Not all functions are fully functional and tested yet!).
+about=Reconstruction of a plugin from a video demonstration. Topography (DEM, point cloud or point table), digitised sections, 3D drillhole visualisation, DXF wireframe import, automatic implicit geological modelling (RBF), grade shells, block models with IDW, nearest neighbour and kriging grade estimation and basic charts. Uses only Python and Qt shipped with QGIS; NumPy (shipped with QGIS) is used optionally for speed.  Plugin appearance is based on never published Implicit Modeller by Mining Geologist, code is my work (Not all functions are fully functional and tested yet!)..
+version=0.8.3
 author=Jan Hlinský
 email=englishaj303@gmail.com
 tracker=https://github.com/englishaj303-arch/Implicit_Modeller-QGIS_4
@@ -15,7 +15,13 @@ category=Plugins
 icon=icon.svg
 experimental=True
 deprecated=False
-changelog=0.6.2 - QGIS 4 fix: scoped QgsTask.Flag.CanCancel enum; tests use check() instead of assert; sample data generator no longer uses the random module (data regenerated)
+changelog=0.8.3 - interpretation in 2D sections: unit points and contact (unit boundary) lines clicked in the section, converted to 3D, saved in the QGIS project and used as extra control points of the implicit model, the lithology body and the block lithology
+    0.8.2 - 2D sections: sections (also bent ones) along a chosen line of drillholes, intersections with geological bodies and grade shells as closed coloured polygons, bend marks, tie-lines where sections cross, plan inset, export to SVG / PDF and to the QGIS map as layers
+    0.8.1 - mesh quality: topology check of closed bodies and wireframes (open / non-manifold edges, degenerate and duplicate triangles, conflicting or inverted normals), problem places highlighted in the 3D scene, automatic hole filling and repair (also before domain assignment and clipping by volume), clean oriented isosurface meshes with volume preserving Taubin smoothing and smooth shading
+    0.8.0 - 3D viewer: software Z-buffer (exact contacts of intersecting bodies, boreholes and sections, exact blending of translucent surfaces), interactive X / Y / Z clipping planes with cut outline, saved camera views (bookmarks in the QGIS project), export of the 3D view to PNG / JPEG
+    0.7.1 - code review fixes: damaged DXF / PLY / OBJ inputs, bounded reads (DXF 100 MB, settings 5 MB), clearer file write errors, header and delimiter detection, user data names in combos are not translated, exact path match for already loaded files, NaN samples in estimation
+    0.7.0 - Settings card moved under Charts in the left panel; new Data card (state, source, counts, warnings, reload / replace of every input), supported formats shown in the UI, multi-file role assignment and required-field checks, tips for decimal commas; compositing; nearest neighbour and ordinary kriging, anisotropic search ellipsoid, several grade fields per run; clipping of blocks and models by meshes or surfaces; variogram, box plot, cumulative and grade-tonnage charts; comparison of grade attributes
+    0.6.2 - QGIS 4 fix: scoped QgsTask.Flag.CanCancel enum; tests use check() instead of assert; sample data generator no longer uses the random module (data regenerated)
     0.6.1 - Developer tooling only: code checker, project map generator, run_all script, architecture and checks documentation, GUI smoke tests inside the project
     0.6.0 - Settings tab (gear icon) with language (English / Czech) and general preferences remembered across sessions. New Settings tab (gear icon): interface language (English / Czech / follow QGIS), remembered across sessions; remembers theme and background colour, window size and position, last/default folder; NumPy switch, rotation quality, message duration, reset to defaults. All texts, messages, tooltips and file dialogs are translated at run time without restarting
     0.5.0 - Open CSV / Excel / ODS / GeoJSON / GeoPackage / Shapefile / DEM / LAS files from the layer selectors; OBJ, STL and PLY wireframes. Open data files directly from the layer selectors ("..." button): CSV/TSV/TXT/DAT/XYZ (delimiter, decimal comma and encoding detected), Excel .xlsx/.xlsm/.xls, OpenDocument .ods (sheet selection), GeoJSON/JSON, GeoPackage, Shapefile, DBF, SQLite. Topography from DEM rasters (GeoTIFF, ASC, IMG, ...) and LAS/LAZ point clouds opened from files. Wireframe import now also reads OBJ, STL (ASCII and binary) and PLY (ASCII and binary) besides DXF

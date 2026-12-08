@@ -1,4 +1,4 @@
-"""Settings tab (gear icon): language and general preferences.
+"""Settings card (left panel, below Charts): language and general preferences.
 
 Everything is stored in the QGIS user profile (QgsSettings, key prefix 'ImplicitModeller/') the moment it is
 changed and restored the next time the plugin starts. The settings of the current project (layers, fields,
@@ -9,7 +9,7 @@ from qgis.core import QgsSettings
 from qgis.PyQt.QtCore import QLocale
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                                 QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+                                 QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..core import accel
 from ..core.i18n import LANGUAGES, get_language, set_language, tr, tr_msg
@@ -161,10 +161,7 @@ class SettingsMixin:
         self.set_version = mark_dynamic(QLabel(""))
         outer.addWidget(self.set_version)
         outer.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(page)
-        return scroll
+        return page          # lives in the left accordion, which already scrolls
 
     # ------------------------------------------------------------ load / apply
     def _load_settings(self):

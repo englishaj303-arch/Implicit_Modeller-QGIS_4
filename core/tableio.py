@@ -37,27 +37,43 @@ def sniff_delimited(path):
         score = (1 if len(set(counts)) == 1 else 0, min(counts))      # consistent column count first
         if score > best_score:
             best, best_score = d, score
+    if best == "," and len({ln.count(";") for ln in lines}) == 1 and lines[0].count(";") > 0 \
+            and all("," not in re.sub(r"\d,\d", "", ln) for ln in lines[1:]):
+        best = ";"          # semicolons separate the columns, the commas are only decimal commas (1,5)
     if best is None:
         best = None if all(len(ln.split()) > 1 for ln in lines) else ","
     decimal = "."
     if best != ",":
-        if any(_DECIMAL_COMMA.search(ln) for ln in lines[1:]):
+        # the first line is data (not a header) in a bare list of numbers, so it is checked as well
+        data_lines = lines if not _has_header(lines[0], best, ".", lines[1]) else lines[1:]
+        if any(_DECIMAL_COMMA.search(ln) for ln in data_lines):
             decimal = ","
-    return {"delimiter": best, "decimal": decimal, "encoding": encoding, "header": _has_header(lines[0], best, decimal)}
+    return {"delimiter": best, "decimal": decimal, "encoding": encoding,
+            "header": _has_header(lines[0], best, decimal, lines[1])}
 
 
-def _has_header(first_line, delimiter, decimal):
-    """False when every field of the first line is a number (e.g. a bare X Y Z point list)."""
-    fields = first_line.split() if delimiter is None else first_line.split(delimiter)
-    fields = [f.strip().strip('"') for f in fields if f.strip()]
-    if not fields:
-        return True
-    for f in fields:
+def _kinds(line, delimiter, decimal):
+    """['n' (number) / 't' (text)] for every non-empty field of a line."""
+    fields = line.split() if delimiter is None else line.split(delimiter)
+    out = []
+    for f in (f.strip().strip('"') for f in fields if f.strip()):
         try:
             float(f.replace(",", ".") if decimal == "," else f)
+            out.append("n")
         except ValueError:
-            return True
-    return False
+            out.append("t")
+    return out
+
+
+def _has_header(first_line, delimiter, decimal, second_line=None):
+    """False for a bare data list: every field of the first line is a number, or (with a second line) the first
+    line mixes numbers and text exactly like the second one (a text column such as a lithology without a header)."""
+    kinds = _kinds(first_line, delimiter, decimal)
+    if not kinds or "t" not in kinds:
+        return not kinds
+    if second_line is not None and "n" in kinds and kinds == _kinds(second_line, delimiter, decimal):
+        return False
+    return True
 
 
 def delimited_uri(path):

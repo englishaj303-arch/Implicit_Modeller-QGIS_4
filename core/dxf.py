@@ -1,6 +1,6 @@
 """Minimal ASCII DXF reader for wireframes (3DFACE, POLYFACE/POLYGON MESH,
 LINE, 3D POLYLINE, LWPOLYLINE). No dependencies."""
-import os
+import math
 
 from .util import Cancelled
 
@@ -13,17 +13,19 @@ class DxfResult:
         self.warnings = []
 
 
-MAX_DXF_BYTES = 150 * 1024 * 1024   # memory guard: parsing needs roughly 10x the file size
+MAX_DXF_BYTES = 100 * 1024 * 1024   # memory guard: parsing needs roughly 10x the file size (about 1 GB)
 
 
 def _pairs(path):
-    if os.path.getsize(path) > MAX_DXF_BYTES:
-        raise ValueError("The DXF file is larger than %d MB - import refused." % (MAX_DXF_BYTES // 1024 // 1024))
     with open(path, "rb") as fh:
         head = fh.read(22)
         if head.startswith(b"AutoCAD Binary DXF"):
             raise ValueError("Binary DXF is not supported - save the file as ASCII DXF.")
-        data = head + fh.read()
+        data = head + fh.read(MAX_DXF_BYTES + 1)       # bounded read: no size check that the file could outgrow
+    if len(data) > MAX_DXF_BYTES:
+        raise ValueError("The DXF file is larger than %d MB - import refused." % (MAX_DXF_BYTES // 1024 // 1024))
+    if b"\x00" in data[:2048]:
+        raise ValueError("The file contains binary data (UTF-16 or a damaged file?) - save it as ASCII DXF.")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -73,9 +75,10 @@ def _entities(path):
 
 def _num(v):
     try:
-        return float(v)
+        f = float(v)
     except ValueError:
         return 0.0
+    return f if math.isfinite(f) else 0.0          # nan / inf in a damaged file must not reach the geometry
 
 
 def _xyz(ent, base):
@@ -164,7 +167,7 @@ def read_dxf(path, progress=None, cancelled=None):
                 coords = [p for vf, p, _ in verts if vf & 64]
                 base = [vid(p) for p in coords]
                 for vf, _, idx in verts:
-                    if vf & 128 and not vf & 64:
+                    if (vf & 128) and not (vf & 64):
                         face = [abs(k) - 1 for k in idx if k != 0]
                         face = [base[k] for k in face if 0 <= k < len(base)]
                         for a in range(1, len(face) - 1):
