@@ -39,5 +39,7 @@ class FuncTask(QgsTask):
                 self._cancel_cb()
         elif result:
             self._ok(self._result)
+        elif self._error is not None:
+            self._err(*self._error)
         else:
-            self._err(*(self._error or (RuntimeError("Unknown error"), "")))
+            self._err(RuntimeError("Task failed without details"), "")

@@ -10,11 +10,11 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout,
 from ..core import accel
 from ..core import block_model as bm
 from ..core import estimation, meshquery, modelling
+from ..core.drillholes import DrillholeData
 from ..core.anisotropy import Ellipsoid
 from ..core.compositing import composite_intervals
 from ..core.variogram import Variogram
 from ..core.i18n import tr, tr_msg
-from ..core.drillholes import DrillholeData
 from ..core.util import PALETTE, category_colors, fmt_num, percentile, ramp_color
 from .accordion import Accordion
 from .combo_i18n import Raw, ctext, fill_combo, find_value
@@ -493,7 +493,7 @@ class BlockModelMixin:
             pts, owners = bm.sub_points(model, sub)
             if surface:
                 heights = meshquery.surface_heights(pts, verts, tris, progress=progress, cancelled=cancelled)
-                chosen = [h is not None and (p[2] <= h if below else p[2] >= h) for p, h in zip(pts, heights)]
+                chosen = [h is not None and (p[2] <= h if below else p[2] >= h) for p, h in zip(pts, heights, strict=False)]
             else:
                 v, t, report, info = modelling.prepare_for_inside(verts, tris, auto)
                 chosen = meshquery.points_in_mesh(pts, v, t, progress=progress, cancelled=cancelled)
@@ -504,21 +504,19 @@ class BlockModelMixin:
             if report is not None:
                 self._mesh_check_messages(name, report, info)
             self._bm_after_geology("Clipped by '%s': %s blocks removed, %s kept." % (name, format(removed, ","),
-                                                                                       format(kept, ",")))
+                                                                                     format(kept, ",")))
 
         self._run("Clipping blocks", work, done)
 
     # ------------------------------------------------------------ grade estimation
-    def _bm_job_samples(self, d, rows, cut, mode, composite):
-        """Samples [(x, y, z, value, lithology)] of one assay field (composited when composite is not None)."""
-        tmp = DrillholeData()
-        tmp.load_assays(rows)
-        if not tmp.assays:
-            return None, tmp.warnings
-        intervals = tmp.assays
+    def _bm_job_samples(self, d, intervals, cut, mode, composite):
+        """Samples [(x, y, z, value, lithology)] of one element (composited when composite is not None)."""
+        warnings = []
+        if not intervals:
+            return None, warnings
         if composite is not None:
             intervals, info = composite_intervals(intervals, **composite)
-            tmp.warnings.append("Compositing: %d intervals -> %d composites of %g m" % (
+            warnings.append("Compositing: %d intervals -> %d composites of %g m" % (
                 info["in"], info["out"], composite["length"]))
         lookup = d.lithology_lookup()
         samples = []
@@ -532,7 +530,7 @@ class BlockModelMixin:
             x, y, z = traj.position_at(mid)
             lith = DrillholeData.lookup_at(lookup[hid], mid) if hid in lookup else None
             samples.append((x, y, z, min(v, cut) if mode == "cap" else v, lith or ""))
-        return samples, tmp.warnings
+        return samples, warnings
 
     def _bm_ellipsoid(self):
         if not self.bm_aniso.isChecked():
@@ -554,7 +552,7 @@ class BlockModelMixin:
     def on_bm_estimate(self):
         model = self._bm_require_model()
         d = self._require_drill()
-        assay = self._need(self.assay_layer.layer(), "Assay")
+        self._need(self.assay_layer.layer(), "Assay")
         first = self._field(self.bm_assay, "Assay Field")
         fields = [first] + [self.bm_more.item(i).text() for i in range(self.bm_more.count())
                             if self.bm_more.item(i).checkState() == Qt.CheckState.Checked]
@@ -568,12 +566,11 @@ class BlockModelMixin:
         restrict = self.bm_restrict.isChecked()
         if restrict and not any(model.attributes.get("lithology", ())):
             raise UserError("Restrict estimation by domain needs a lithology: run Assign Geology first.")
+        self._check_policy_current(d)
         jobs = []
         for field in fields:
-            rows = self._read_tipped(assay, [self._field(self.a_id, "Assay HoleID"),
-                                             self._field(self.a_from, "Assay From"),
-                                             self._field(self.a_to, "Assay To"), field], (False, True, True, True))
-            samples, warns = self._bm_job_samples(d, rows, cut, mode, composite)
+            intervals = self._ensure_analyte(d, field)
+            samples, warns = self._bm_job_samples(d, intervals, cut, mode, composite)
             for w in warns[:3]:
                 QgsMessageLog.logMessage(tr_msg(w), LOG_TAG, lvl("Warning"))
             if samples is None:
@@ -647,7 +644,7 @@ class BlockModelMixin:
         if col is None:
             raise UserError("Choose a block attribute (create and estimate the block model first).")
         act = m.attributes["active"]
-        return [v for v, a in zip(col, act) if a and isinstance(v, (int, float)) and not isinstance(v, bool)
+        return [v for v, a in zip(col, act, strict=False) if a and isinstance(v, (int, float)) and not isinstance(v, bool)
                 and v == v]
 
     # ------------------------------------------------------------ display

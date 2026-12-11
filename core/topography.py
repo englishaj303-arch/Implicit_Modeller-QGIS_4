@@ -1,4 +1,5 @@
 """Topographic surface from X/Y/Z points (IDW on a regular grid, pure Python)."""
+import heapq
 import math
 
 from .util import Cancelled
@@ -33,6 +34,7 @@ class Topography:
         buckets = {}
         for p in points:
             buckets.setdefault((int((p[0] - xmin) // cs), int((p[1] - ymin) // cs)), []).append(p)
+        rmax = 1 + max(max(k[0] for k in buckets), max(k[1] for k in buckets))       # rings beyond this are empty
         zs = []
         for j in range(ny):
             if cancelled and cancelled():
@@ -40,28 +42,26 @@ class Topography:
             y = ymin + j * dy
             for i in range(nx):
                 x = xmin + i * dx
-                zs.append(cls._idw(x, y, buckets, cs, xmin, ymin, k, power, points))
+                zs.append(cls._idw(x, y, buckets, cs, xmin, ymin, k, power, points, rmax))
             if progress:
                 progress((j + 1) / ny)
         return cls(xmin, ymin, dx, dy, nx, ny, zs)
 
     @staticmethod
-    def _idw(x, y, buckets, cs, xmin, ymin, k, power, points):
+    def _idw(x, y, buckets, cs, xmin, ymin, k, power, points, rmax=200):
         total = len(points)
         bi, bj = int((x - xmin) // cs), int((y - ymin) // cs)
-        r = 1
-        cand = []
-        while True:
-            cand = []
-            for ii in range(bi - r, bi + r + 1):
-                for jj in range(bj - r, bj + r + 1):
-                    cand.extend(buckets.get((ii, jj), ()))
-            if len(cand) >= k or len(cand) >= total or r > 200:
-                break
+        cand = list(buckets.get((bi, bj), ()))
+        r = 0
+        while len(cand) < min(k, total) and r < rmax:
             r += 1
-        if len(cand) < min(k, total):          # sparse data: fallback = search all points
+            for ii in range(bi - r, bi + r + 1):                 # only the new ring of buckets
+                edge = abs(ii - bi) == r
+                for jj in (range(bj - r, bj + r + 1) if edge else (bj - r, bj + r)):
+                    cand.extend(buckets.get((ii, jj), ()))
+        if len(cand) < min(k, total):          # not enough points found: search all of them
             cand = points
-        d2 = sorted(((p[0] - x) ** 2 + (p[1] - y) ** 2, p[2]) for p in cand)[:k]
+        d2 = heapq.nsmallest(k, [((p[0] - x) ** 2 + (p[1] - y) ** 2, p[2]) for p in cand])
         if d2[0][0] < 1e-12:
             return d2[0][1]
         sw = swz = 0.0

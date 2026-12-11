@@ -22,6 +22,8 @@ def estimate_idw(model, samples, field, power=2.0, radius=50.0, min_samples=2, m
     (radius is then the major range)."""
     if not (power > 0 and radius > 0):
         raise ValueError("IDW power and search radius must be positive.")
+    if power > 50:
+        raise ValueError("IDW power above 50 is not meaningful (the weights would overflow).")
     if min_samples < 1 or max_samples < min_samples:
         raise ValueError("Samples: min must be >= 1 and max must be >= min.")
     g = model.grid
@@ -52,7 +54,7 @@ def estimate_idw(model, samples, field, power=2.0, radius=50.0, min_samples=2, m
         if not done:
             res = _estimate_python(centers, block_dom, samples, power, radius, min_samples, max_samples,
                                    progress, cancelled)
-        for i, (v, c) in zip(idxs, res):
+        for i, (v, c) in zip(idxs, res, strict=False):
             values[i] = v
             counts[i] = c
     model.attributes[field] = values
@@ -75,7 +77,7 @@ def _apply_ellipsoid(centers, samples, ellipsoid):
         return centers, samples
     new_centers = ellipsoid.transform(centers)
     moved = ellipsoid.transform([(s[0], s[1], s[2]) for s in samples])
-    return new_centers, [(p[0], p[1], p[2], s[3], s[4]) for p, s in zip(moved, samples)]
+    return new_centers, [(p[0], p[1], p[2], s[3], s[4]) for p, s in zip(moved, samples, strict=False)]
 
 
 def estimate_nn(model, samples, field, radius=50.0, restrict_domain=False, domain_attr="lithology",
@@ -109,7 +111,7 @@ def estimate_ok(model, samples, field, variogram, radius=50.0, min_samples=2, ma
     if samples:
         np = accel.np_or_none()
         for q, (found, i) in enumerate(zip(_neighbours(centers, block_dom, samples, radius, max_samples,
-                                                       cancelled), idxs)):
+                                                       cancelled), idxs, strict=False)):
             if progress and q % 200 == 0:
                 progress(q / max(1, len(idxs)))
             counts[i] = len(found)
@@ -179,8 +181,8 @@ def _krige_one(np, centre, near, variogram):
     if sol is None:
         return None
     w, mu = sol[:m], sol[m]
-    est = math.fsum(wi * vi for wi, vi in zip(w, vals))
-    var = max(0.0, c0 - math.fsum(wi * ri for wi, ri in zip(w, rhs)) - mu)
+    est = math.fsum(wi * vi for wi, vi in zip(w, vals, strict=False))
+    var = max(0.0, c0 - math.fsum(wi * ri for wi, ri in zip(w, rhs, strict=False)) - mu)
     return est, var
 
 
@@ -215,7 +217,7 @@ def _weights_value(d2_list, vals, power):
         return vals[nearest]
     half = power / 2.0
     sw = swz = 0.0
-    for d2, v in zip(d2_list, vals):
+    for d2, v in zip(d2_list, vals, strict=False):
         w = 1.0 / (d2 ** half)
         sw += w
         swz += w * v
@@ -320,8 +322,8 @@ def _estimate_numpy(np, centers, block_dom, samples, power, radius, min_n, max_n
         idx = np.arange(len(rows))
         est = np.where(masked[idx, jmin] < 1e-18, vk[idx, jmin], est)    # centre coincides with a sample
         est = np.where(cnt == 1, vk[idx, jmin], est)                     # a single sample: exactly its value
-        for q, e_, c_ in zip(rows_list, est.tolist(), cnt.tolist()):
+        for q, e_, c_ in zip(rows_list, est.tolist(), cnt.tolist(), strict=False):
             cnt_all[q] = c_
             if c_ >= min_n:
                 est_all[q] = e_
-    return list(zip(est_all, cnt_all))
+    return list(zip(est_all, cnt_all, strict=False))

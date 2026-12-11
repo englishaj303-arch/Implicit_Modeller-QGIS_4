@@ -87,8 +87,9 @@ def surface_heights(points, verts, tris, progress=None, cancelled=None):
     for a, b, c in tris:
         pa, pb, pc = verts[a], verts[b], verts[c]
         d = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
-        if abs(d) < 1e-18:
-            continue                                      # vertical triangle: no height at a point
+        scale = math.hypot(pb[0] - pa[0], pb[1] - pa[1]) * math.hypot(pc[0] - pa[0], pc[1] - pa[1])
+        if abs(d) <= 1e-12 * scale or scale == 0.0:
+            continue            # vertical (or collapsed) triangle: no height at a point; relative, so it holds in UTM
         k = len(data)
         data.append((pa, pb, pc, d))
         for i in range(int((min(pa[0], pb[0], pc[0]) - x0) / cw), int((max(pa[0], pb[0], pc[0]) - x0) / cw) + 1):
@@ -123,7 +124,7 @@ def surface_heights(points, verts, tris, progress=None, cancelled=None):
 def _bbox_size(verts):
     if not verts:
         return 1.0
-    xs, ys, zs = zip(*verts)
+    xs, ys, zs = zip(*verts, strict=False)
     return max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1e-12)
 
 
@@ -239,7 +240,6 @@ def vertex_normals(verts, tris):
         ln = math.sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2])
         out.append((s[0] / ln, s[1] / ln, s[2] / ln) if ln > 0 else (0.0, 0.0, 1.0))
     return out
-
 
 
 def turn_inside_out_pieces(verts, tris):

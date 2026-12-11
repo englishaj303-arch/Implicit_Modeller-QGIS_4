@@ -15,7 +15,7 @@ from ..core.i18n import tr, tr_msg
 from .block_panel import RESERVED
 from .combo_i18n import ctext, fill_combo
 from .common import LOG_TAG, UserError, guard, lvl
-from .file_loader import format_help, multi_filter, open_file_as_layer
+from .file_loader import find_loaded_layer, format_help, multi_filter, open_file_as_layer
 from .retranslate import mark_dynamic
 from .widgets import GEOM_X, GEOM_Y, GEOM_Z
 
@@ -198,7 +198,8 @@ class DataPanelMixin:
         if not isinstance(layer, QgsVectorLayer):
             return []
         numeric = {f.name(): f.isNumeric() for f in layer.fields()}
-        numeric.update({GEOM_X: True, GEOM_Y: True, GEOM_Z: True})
+        if layer.isSpatial():
+            numeric.update({GEOM_X: True, GEOM_Y: True, GEOM_Z: True})      # the geometry gives X / Y / Z
         mapping = {slot: combo.field_name() for slot, combo in self._data_role_slots()[role].items()}
         return [self._issue_text(i) for i in datacheck.check_mapping(role, mapping, numeric, check_types)]
 
@@ -283,7 +284,7 @@ class DataPanelMixin:
             counts = {"Collar": tr_msg("%d holes loaded" % len(d.collars)),
                       "Survey": tr_msg("%d holes with a survey loaded" % len(d.surveys)),
                       "Geology": tr_msg("%d intervals, %d lithologies loaded" % (len(d.geology), len(d.lithologies))),
-                      "Assay": tr_msg("%d intervals loaded" % len(d.assays))}
+                      "Assay": self._assay_summary_text(d)}
             loaded = counts[role]
             info += "\n" + loaded
         card.set_state(("warn" if warnings else "ok") if loaded else "selected", info, warnings)
@@ -339,7 +340,7 @@ class DataPanelMixin:
         """`_read`, plus a tip in the message bar when a numeric column holds text such as '1,5' or '1 200'."""
         rows = self._read(layer, names)
         tips = []
-        for i, (name, must_be_numeric) in enumerate(zip(names, numeric_flags)):
+        for i, (name, must_be_numeric) in enumerate(zip(names, numeric_flags, strict=False)):
             if not must_be_numeric or name in (GEOM_X, GEOM_Y, GEOM_Z):
                 continue
             diag = datacheck.diagnose_numeric_text([r[i] for r in rows])
@@ -398,13 +399,16 @@ class DataPanelMixin:
             if role in seen:
                 self.msg("Role %s was assigned to more than one file - only the first is used." % tr(role), "Warning")
                 continue
-            seen.add(role)
+            was_open = find_loaded_layer(path) is not None
             layer = open_file_as_layer(path, "topo" if role == "Topography" else "table", self)
             if layer is None:
                 continue
             if not self._role_combo(role).select_layer(layer):
                 self.msg("%s cannot be used as %s (wrong layer type)." % (os.path.basename(path), tr(role)), "Warning")
+                if not was_open:                         # do not leave a layer in the project that nothing uses
+                    QgsProject.instance().removeMapLayer(layer.id())
                 continue
+            seen.add(role)                               # a role is used up only by a file that really got it
             loaded.append(role)
         if not loaded:
             return

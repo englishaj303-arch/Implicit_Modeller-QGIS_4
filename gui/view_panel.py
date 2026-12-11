@@ -43,6 +43,16 @@ class ViewPanelMixin:
         self.depth_combo.currentIndexChanged.connect(lambda _=0: self._depth_changed())
         row.addWidget(self.depth_combo)
         row.addSpacing(10)
+        self.btn_clip = QToolButton()
+        self.btn_clip.setText("Clip planes")
+        self.btn_clip.setCheckable(True)
+        self.btn_clip.setToolTip("Show the clipping plane controls (look inside closed bodies)")
+        row.addWidget(self.btn_clip)
+        clip_row = QWidget()
+        clip_lay = QHBoxLayout(clip_row)
+        clip_lay.setContentsMargins(0, 0, 0, 0)
+        clip_row.setVisible(False)
+        self.btn_clip.toggled.connect(clip_row.setVisible)
         self.clip_checks, self.clip_sliders, self.clip_sides, self.clip_labels = [], [], [], []
         for axis, name in enumerate(AXES):
             chk = QCheckBox("Clip " + name)
@@ -61,18 +71,20 @@ class ViewPanelMixin:
             sld.valueChanged.connect(lambda _=0, a=axis: self._clip_changed(a))
             side.toggled.connect(lambda _=False, a=axis: self._clip_changed(a))
             for wdg in (chk, sld, side, lab):
-                row.addWidget(wdg, 1 if wdg is sld else 0)
+                clip_lay.addWidget(wdg, 1 if wdg is sld else 0)
             self.clip_checks.append(chk)
             self.clip_sliders.append(sld)
             self.clip_sides.append(side)
             self.clip_labels.append(lab)
-            row.addSpacing(6)
+            clip_lay.addSpacing(6)
         self.clip_outline = self._reg("view.outline", QCheckBox("Cut outline"))
         self.clip_outline.setChecked(True)
         self.clip_outline.setToolTip("Draw a line where a clipping plane cuts a surface")
         self.clip_outline.toggled.connect(lambda on: self.viewer.set_cut_outline(on))
-        row.addWidget(self.clip_outline)
+        clip_lay.addWidget(self.clip_outline)
+        row.addStretch(1)
         lay.addLayout(row)
+        lay.addWidget(clip_row)
         # row 2: bookmarks and export
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Saved views"))
@@ -151,6 +163,8 @@ class ViewPanelMixin:
             for wdg in (self.clip_checks[axis], self.clip_sliders[axis], self.clip_sides[axis]):
                 wdg.blockSignals(False)
         self._clip_labels_refresh()
+        if any(c["enabled"] for c in self.viewer.clip):
+            self.btn_clip.setChecked(True)                  # a restored view with clipping shows its controls
 
     def _bookmark_chosen(self, index):
         name = ctext(self.bookmark_combo)

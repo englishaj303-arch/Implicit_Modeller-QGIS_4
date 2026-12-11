@@ -2,9 +2,9 @@
 name=Implicit Modeller
 qgisMinimumVersion=4.0
 qgisMaximumVersion=4.99
-description=Drillholes, sections, implicit 3D geological modelling and basic statistics directly in QGIS (no required dependencies).Plugin appearance is based on never published Implicit Modeller by Mining Geologist, code is my work (Not all functions are fully functional and tested yet!).
-about=Reconstruction of a plugin from a video demonstration. Topography (DEM, point cloud or point table), digitised sections, 3D drillhole visualisation, DXF wireframe import, automatic implicit geological modelling (RBF), grade shells, block models with IDW, nearest neighbour and kriging grade estimation and basic charts. Uses only Python and Qt shipped with QGIS; NumPy (shipped with QGIS) is used optionally for speed.  Plugin appearance is based on never published Implicit Modeller by Mining Geologist, code is my work (Not all functions are fully functional and tested yet!)..
-version=0.8.3
+description=Drillholes, sections, implicit 3D geological modelling and basic statistics directly in QGIS (no required dependencies).
+about=Reconstruction of a plugin from a video demonstration. Topography (DEM, point cloud or point table), digitised sections, 3D drillhole visualisation, DXF wireframe import, automatic implicit geological modelling (RBF), grade shells, block models with IDW, nearest neighbour and kriging grade estimation and basic charts. Uses only Python and Qt shipped with QGIS; NumPy (shipped with QGIS) is used optionally for speed.  Plugin appearance is based on never published Implicit Modeller by Mining Geologist, code is my work (Not all functions are fully tested yet!).
+version=0.8.5
 author=Jan Hlinský
 email=englishaj303@gmail.com
 tracker=https://github.com/englishaj303-arch/Implicit_Modeller-QGIS_4
@@ -15,7 +15,9 @@ category=Plugins
 icon=icon.svg
 experimental=True
 deprecated=False
-changelog=0.8.3 - interpretation in 2D sections: unit points and contact (unit boundary) lines clicked in the section, converted to 3D, saved in the QGIS project and used as extra control points of the implicit model, the lithology body and the block lithology
+changelog=0.8.5 - HELP.md (English user guide, opened from Settings > Help > Open Help); review fixes: interpretation loaded once (not on every language change), bounded STL / PLY reads, DXF polymesh without degenerate triangles, faster topography interpolation over empty areas, relative tolerance in surface heights, safer opening of several files, misc. guards
+    0.8.4 - several elements at once (Au, Ag, Cu ... loaded together, switched without re-mapping), detection limits (<0.01 -> half of the limit, >, ND, negative values), check and resolving of overlapping / missing from-to intervals; code review: Ruff B905 / Flake8 E1xx-E3xx style findings fixed, style checks added to tools/check_code.py, calmer 3D and 2D toolbars
+    0.8.3 - interpretation in 2D sections: unit points and contact (unit boundary) lines clicked in the section, converted to 3D, saved in the QGIS project and used as extra control points of the implicit model, the lithology body and the block lithology
     0.8.2 - 2D sections: sections (also bent ones) along a chosen line of drillholes, intersections with geological bodies and grade shells as closed coloured polygons, bend marks, tie-lines where sections cross, plan inset, export to SVG / PDF and to the QGIS map as layers
     0.8.1 - mesh quality: topology check of closed bodies and wireframes (open / non-manifold edges, degenerate and duplicate triangles, conflicting or inverted normals), problem places highlighted in the 3D scene, automatic hole filling and repair (also before domain assignment and clipping by volume), clean oriented isosurface meshes with volume preserving Taubin smoothing and smooth shading
     0.8.0 - 3D viewer: software Z-buffer (exact contacts of intersecting bodies, boreholes and sections, exact blending of translucent surfaces), interactive X / Y / Z clipping planes with cut outline, saved camera views (bookmarks in the QGIS project), export of the 3D view to PNG / JPEG

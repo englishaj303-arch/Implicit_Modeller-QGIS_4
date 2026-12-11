@@ -10,7 +10,6 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, Q
 from ..core import block_model as bm
 from ..core import meshquery, modelling, stats
 from ..core.compositing import composite_intervals
-from ..core.drillholes import DrillholeData
 from ..core.i18n import tr, tr_msg
 from ..core.variogram import experimental_variogram, suggest_model
 from .combo_i18n import Raw, ctext, fill_combo, find_value
@@ -58,17 +57,14 @@ class GeostatMixin:
 
     @guard
     def on_composite(self):
-        layer = self._need(self.assay_layer.layer(), "Assay")
-        rows = self._read_tipped(layer, [self._field(self.a_id, "Assay HoleID"), self._field(self.a_from, "Assay From"),
-                                         self._field(self.a_to, "Assay To"), self._field(self.a_val, "Assay")],
-                                 (False, True, True, True))
-        tmp = DrillholeData()
-        tmp.load_assays(rows)
-        if not tmp.assays:
+        d = self._require_drill()
+        element = self._element_name()
+        intervals = self._ensure_analyte(d, element)
+        if not intervals:
             raise UserError("Compositing: the assay field has no valid numeric intervals.")
         params = self._composite_params()
         try:
-            comp, info = composite_intervals(tmp.assays, **params)
+            comp, info = composite_intervals(intervals, **params)
         except ValueError as exc:
             raise UserError(str(exc)) from exc
         if not comp:
@@ -79,9 +75,9 @@ class GeostatMixin:
             return sum((t - f) * v for _, f, t, v in items) / length if length > 0 else 0.0
 
         self._bm_show_table([tr("HoleID"), tr("From"), tr("To"), tr("Composite grade")], comp,
-                            tr_msg("Composites of %g m - %s" % (params["length"], self._field(self.a_val, "Assay"))))
+                            tr_msg("Composites of %g m - %s" % (params["length"], element)))
         self.msg("Compositing: %d intervals -> %d composites in %d holes (%d dropped). Length-weighted mean %.4g -> %.4g."
-                 % (info["in"], info["out"], info["holes"], info["dropped"], wmean(tmp.assays), wmean(comp)), "Success")
+                 % (info["in"], info["out"], info["holes"], info["dropped"], wmean(intervals), wmean(comp)), "Success")
 
     # ================================================================ charts: distribution and variogram
     def _chart_extra_pages(self, inner):
@@ -243,7 +239,7 @@ class GeostatMixin:
         pts, vals = self._vario_samples(self.vg_comp.isChecked())
         lag, nlags = self.vg_lag.value(), self.vg_n.value()
         model = self._bm_variogram() if self.vg_model.isChecked() else None
-        field = self.a_val.field_name() or "Assay"
+        field = (self.drill.assay_name if self.drill is not None else "") or "Assay"
 
         def work(progress, cancelled):
             return experimental_variogram(pts, vals, lag, nlags, cancelled=cancelled)
@@ -369,9 +365,9 @@ class GeostatMixin:
             if surface:
                 heights = meshquery.surface_heights(cents, cv, ct, progress=progress, cancelled=cancelled)
                 if mode == "Keep below surface":
-                    flags = [h is not None and c[2] <= h for c, h in zip(cents, heights)]
+                    flags = [h is not None and c[2] <= h for c, h in zip(cents, heights, strict=False)]
                 else:
-                    flags = [h is not None and c[2] >= h for c, h in zip(cents, heights)]
+                    flags = [h is not None and c[2] >= h for c, h in zip(cents, heights, strict=False)]
             else:
                 v, t, report, info = modelling.prepare_for_inside(cv, ct, auto)
                 inside = meshquery.points_in_mesh(cents, v, t, progress=progress, cancelled=cancelled)

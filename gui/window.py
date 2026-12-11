@@ -22,8 +22,8 @@ from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubl
 from ..core import accel
 from ..core.i18n import tr, tr_msg
 from ..core import meshio
+from ..core import assays as assaylib
 from ..core import interpretation, modelling, stats, viewstate
-from ..core.drillholes import DrillholeData
 from ..core.export import write_obj
 from ..core.section import build_section
 from ..core.topography import Topography
@@ -31,6 +31,7 @@ from ..core.util import PALETTE, category_colors, percentile, ramp_color, to_flo
 from .accordion import Accordion
 from .block_panel import BlockModelMixin
 from .combo_i18n import ctext, fill_combo, select_value
+from .assay_panel import AssayPanelMixin
 from .data_panel import DataPanelMixin
 from .geostat_panel import GeostatMixin
 from .interpret_panel import InterpretationMixin
@@ -59,8 +60,8 @@ def _label_ge(threshold, value):
 MAX_CONFIG_BYTES = 5 * 1024 * 1024      # settings files are a few kB; larger files are not settings
 
 
-class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, SectionToolsMixin, InterpretationMixin,
-                             ViewPanelMixin, SettingsMixin, BlockModelMixin, QMainWindow):
+class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, MeshQualityMixin, SectionToolsMixin,
+                             InterpretationMixin, ViewPanelMixin, SettingsMixin, BlockModelMixin, QMainWindow):
     """Stand-alone non-modal window above the main QGIS window."""
 
     visibilityChanged = pyqtSignal(bool)
@@ -85,6 +86,8 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
         self._persist = {}
         self._build_ui()
         self._load_settings()               # language, theme, window geometry, folders, NumPy, ...
+        self._interp_load()                 # saved interpretation points of the project (once, not on every translation)
+        QgsProject.instance().readProject.connect(self._on_project_read_interp)
 
     # ================================================================ UI
     def _build_ui(self):
@@ -102,6 +105,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
         outer.addWidget(split, 1)
         row = QHBoxLayout()
         self.status = mark_dynamic(QLabel(tr("Ready.")))
+        self.status.setTextFormat(Qt.TextFormat.PlainText)       # object / layer names may contain < >
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -134,9 +138,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
         self._update_topo_widgets()
         self._bm_update_info()
         self._data_refresh()
-        self._interp_load()
         self._interp_refresh_units()
-        QgsProject.instance().readProject.connect(self._on_project_read_interp)
         self.set_version.setText(tr_msg("Implicit Modeller %s (QGIS 4)" % plugin_version()))
         self._refresh_lists()
         for button in self.findChildren(ColorButton):
@@ -341,6 +343,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
         for t, c in (("HoleID", self.a_id), ("From", self.a_from), ("To", self.a_to), ("Assay", self.a_val)):
             f.addRow(t, c)
         f.addRow(self._btn("View Table", lambda: self.on_view_table(self.assay_layer)))
+        self._assay_form_rows(f)
         inner.addItem(w, "Assay Fields")
         inner.addItem(self._page_compositing(), "Compositing")
         inner.addItem(self._page_section_from_holes(), "Section from Holes")
@@ -684,7 +687,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
         geom_cols = {GEOM_X: 0, GEOM_Y: 1, GEOM_Z: 2}
         fields = layer.fields()
         idxs = [None if n in geom_cols else fields.lookupField(n) for n in names]
-        for n, i in zip(names, idxs):
+        for n, i in zip(names, idxs, strict=False):
             if i is not None and i < 0:
                 raise UserError("Layer %s has no field %s." % (layer.name(), n))
         out = []
@@ -692,7 +695,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
             attrs = feat.attributes()
             geom = None
             row = []
-            for n, i in zip(names, idxs):
+            for n, i in zip(names, idxs, strict=False):
                 if i is not None:
                     row.append(attrs[i])
                     continue
@@ -708,7 +711,16 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
         return out
 
     def _read_column(self, layer, field):
-        return [v for (raw,) in self._read(layer, [field]) for v in [to_float(raw)] if v is not None]
+        """Numeric values of a field; text results such as '<0.01' are converted by the detection settings."""
+        policy = self._policy()
+        out = []
+        for (raw,) in self._read(layer, [field]):
+            v = to_float(raw)
+            if v is None:
+                v = assaylib.parse_value(raw, policy)[0]
+            if v is not None:
+                out.append(v)
+        return out
 
     # ================================================================ theme
     def on_theme(self, text):
@@ -805,7 +817,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
                 self.viewer._invalidate()
         elif a_exp is not None and act == a_exp:
             path, _ = QFileDialog.getSaveFileName(self, tr("Export OBJ"), self._start_path(o.name + ".obj"),
-                                                   "Wavefront OBJ (*.obj)")
+                                                  "Wavefront OBJ (*.obj)")
             if path:
                 with file_errors():
                     write_obj(path, o.verts, o.tris, o.name)
@@ -1039,7 +1051,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
     def _read_drill_tables(self):
         self._require_inputs()
         collar = self._need(self.collar_layer.layer(), "Collar")
-        d = DrillholeData()
+        d = self._new_drill()
         d.load_collars(self._read_tipped(collar, [self._field(self.c_id, "Collar HoleID"),
                                                   self._field(self.c_x, "Collar X"), self._field(self.c_y, "Collar Y"),
                                                   self._field(self.c_z, "Collar Z")], (False, True, True, True)))
@@ -1059,11 +1071,8 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
             gfields = [self._field(self.g_id, "Geology HoleID"), self._field(self.g_from, "Geology From"),
                        self._field(self.g_to, "Geology To"), self._field(self.g_lith, "Lithology")]
             d.load_geology(self._read_tipped(geo, gfields, (False, True, True, False)))
-        assay = self.assay_layer.layer()
-        if assay is not None:
-            afields = [self._field(self.a_id, "Assay HoleID"), self._field(self.a_from, "Assay From"),
-                       self._field(self.a_to, "Assay To"), self._field(self.a_val, "Assay")]
-            d.load_assays(self._read_tipped(assay, afields, (False, True, True, True)))
+        if self.assay_layer.layer() is not None:
+            self._load_assay_table(d)
         return d
 
     @guard
@@ -1092,8 +1101,9 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
             it.setIcon(QIcon(pm))
         self.lw_lith.clear()
         self.lw_lith.addItems(d.lithologies)
-        txt = tr_msg("Get Data: %d holes, %d geology and %d assay intervals." % (
-            len(d.collars), len(d.geology), len(d.assays)))
+        self._assay_refresh_active()
+        txt = tr_msg("Get Data: %d holes, %d geology and %d assay intervals (%d elements)." % (
+            len(d.collars), len(d.geology), len(d.assays), len(d.analytes)))
         for w in d.warnings[:6]:
             QgsMessageLog.logMessage(tr_msg(w), LOG_TAG, lvl("Warning"))
         if d.warnings:
@@ -1133,10 +1143,10 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
                 hi = lo + 1.0
             for p0, p1, v in d.interval_segments(d.assays):
                 segs.append((p0, p1, ramp_color((v - lo) / (hi - lo))))
-            legend = {"title": "%s (2–98 %%)" % (self.a_val.field_name() or "Assay"), "range": (lo, hi)}
+            legend = {"title": "%s (2–98 %%)" % (d.assay_name or "Assay"), "range": (lo, hi)}
         else:
             for traj in d.trajectories.values():
-                for a, b in zip(traj.points, traj.points[1:]):
+                for a, b in zip(traj.points, traj.points[1:], strict=False):
                     segs.append((a, b, (130, 130, 130)))
         self.plot_segs = segs
         self.viewer.remove_group("drillholes")
@@ -1243,12 +1253,12 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
                                                     res, smooth, progress, cancelled, mesh_smooth, extra)
 
         self._run("Modelling lithology", work, lambda r: self._show_bodies("lithology", r[0], r[1],
-                                                                             colors=self.lith_colors))
+                                                                           colors=self.lith_colors))
 
     @guard
     def on_grade_shells(self):
         d, topo_fn, ztop = self._model_common()
-        assay = self._need(self.assay_layer.layer(), "Assay")
+        self._need(self.assay_layer.layer(), "Assay")
         field = self._field(self.gs_grade, "Grade")
         lo, hi, step = self.gs_min.value(), self.gs_max.value(), self.gs_int.value()
         if hi < lo:
@@ -1260,24 +1270,16 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
         while v <= hi + 1e-12 and len(ths) < 12:
             ths.append(v)
             v += step
-        rows = self._read(assay, [self._field(self.a_id, "Assay HoleID"), self._field(self.a_from, "Assay From"),
-                                  self._field(self.a_to, "Assay To"), field])
         res = ctext(self.res_combo)
         mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
-        tmp = DrillholeData()                  # load and check the data right away in the main thread (it is fast)
-        tmp.load_assays(rows)
-        if not tmp.assays:
-            raise UserError("Grade Shells: field %s has no valid numeric intervals. %s"
-                            % (field, " ".join(tmp.warnings[:2])))
-        for w in tmp.warnings[:3]:
-            QgsMessageLog.logMessage(w, LOG_TAG, lvl("Warning"))
-        values = [v for *_, v in tmp.assays]
+        intervals = self._ensure_analyte(d, field)
+        values = [v for *_, v in intervals]
         if not any(min(values) < t <= max(values) for t in ths):
             raise UserError("Grade Shells: no threshold (%g ... %g) lies within the data range %g ... %g."
                             % (ths[0], ths[-1], min(values), max(values)))
 
         def work(progress, cancelled):
-            items = d.sample_assays(tmp.assays)
+            items = d.sample_assays(intervals)
             spec = [("Grade ≥ %g" % t, partial(_label_ge, t)) for t in ths]
             return modelling.build_indicator_bodies(items, spec, d.bounds(), topo_fn, ztop, res, 1e-3,
                                                     progress, cancelled, mesh_smooth)
@@ -1314,7 +1316,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
                 self.msg(w, "Warning")
             idx = sum(1 for o in self.viewer.objects if o.group == "wireframe")
             col = PALETTE[(idx + 3) % len(PALETTE)]
-            segs = [(a, b, col) for pl in res.polylines for a, b in zip(pl, pl[1:])]
+            segs = [(a, b, col) for pl in res.polylines for a, b in zip(pl, pl[1:], strict=False)]
             if not res.triangles and not segs:
                 raise UserError("The file contains no supported geometry.")
             self._add_object(SceneObject(name, "wireframe", res.vertices, res.triangles, segs=segs, color=col,
@@ -1388,7 +1390,7 @@ class ImplicitModellerWindow(DataPanelMixin, GeostatMixin, MeshQualityMixin, Sec
     @guard
     def on_clear_3d(self):
         if QMessageBox.question(self, tr("Clear 3D"), tr("Remove all objects from the 3D view "
-                                                                 "(including sections and their 2D previews)?")) != QMessageBox.StandardButton.Yes:
+                                                         "(including sections and their 2D previews)?")) != QMessageBox.StandardButton.Yes:
             return
         self.viewer.clear()
         self.topo = None

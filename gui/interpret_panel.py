@@ -37,13 +37,14 @@ class InterpretationMixin:
         self.interp_upper.setToolTip("Unit of the point, or the upper (younger) unit of the contact")
         self.interp_lower.setToolTip("The lower (older) unit of the contact")
         row.addWidget(self.interp_mode)
-        row.addWidget(QLabel("Unit"))
-        row.addWidget(self.interp_upper)
+        self.interp_unit_label = QLabel("Unit")
         self.interp_lower_label = QLabel("below")
-        row.addWidget(self.interp_lower_label)
-        row.addWidget(self.interp_lower)
-        row.addWidget(self._btn("Finish Line", self._interp_finish, "Finishes the contact line that is being drawn"))
-        row.addWidget(self._btn("Delete Last", self.on_interp_delete_last, "Deletes the last interpretation you added"))
+        self.interp_finish_btn = self._btn("Finish Line", self._interp_finish, "Finishes the contact line that is being drawn")
+        self.interp_delete_btn = self._btn("Delete Last", self.on_interp_delete_last,
+                                           "Deletes the last interpretation you added")
+        for wdg in (self.interp_unit_label, self.interp_upper, self.interp_lower_label, self.interp_lower,
+                    self.interp_finish_btn, self.interp_delete_btn):
+            row.addWidget(wdg)
         row.addStretch(1)
         self.interpretations = []
         return row
@@ -84,9 +85,11 @@ class InterpretationMixin:
 
     def _interp_mode_changed(self):
         mode = self.interp_mode.currentData() or "off"
-        contact = mode == "line"
-        self.interp_lower.setVisible(contact)
-        self.interp_lower_label.setVisible(contact)
+        contact, active = mode == "line", mode != "off"
+        for wdg in (self.interp_unit_label, self.interp_upper, self.interp_delete_btn):
+            wdg.setVisible(active)                      # the unit choice is only needed while interpreting
+        for wdg in (self.interp_lower, self.interp_lower_label, self.interp_finish_btn):
+            wdg.setVisible(contact)
         self.view2d.set_mode(mode)
 
     # ------------------------------------------------------------ clicking
@@ -193,7 +196,7 @@ class InterpretationMixin:
                     for dx, dy, dz in ((size, 0, 0), (0, size, 0), (0, 0, size)):
                         segs.append(((x - dx, y - dy, z - dz), (x + dx, y + dy, z + dz), rgb))
                 if it["kind"] == "contact":
-                    segs.extend((a, c, rgb) for a, c in zip(pts, pts[1:]))
+                    segs.extend((a, c, rgb) for a, c in zip(pts, pts[1:], strict=False))
             self.viewer.add_object(SceneObject("Interpretation", GROUP, segs=segs, color=CONTACT_COLOR, seg_width=3.0))
         self._refresh_lists()
 

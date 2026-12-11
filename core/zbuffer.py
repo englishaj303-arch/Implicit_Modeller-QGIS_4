@@ -129,7 +129,7 @@ def project(points, cam):
 def near_plane(cam, near):
     """The camera's near plane in the form used by clip_triangles (keeps what is in front of it)."""
     fwd = tuple(cam["fwd"])
-    off = sum(f * p for f, p in zip(fwd, cam["pos"])) + near
+    off = sum(f * p for f, p in zip(fwd, cam["pos"], strict=False)) + near
     return fwd, off, False
 
 

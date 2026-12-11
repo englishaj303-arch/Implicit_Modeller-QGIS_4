@@ -22,6 +22,11 @@ class ImplicitModellerPlugin:
         self.iface.addToolBarIcon(self.action)
 
     def _ensure_window(self):
+        if self.window is not None:
+            try:
+                self.window.isVisible()              # raises RuntimeError when Qt has deleted the window
+            except RuntimeError:
+                self.window = None
         if self.window is None:
             from .gui.window import ImplicitModellerWindow
             self.window = ImplicitModellerWindow(self.iface, self.iface.mainWindow())

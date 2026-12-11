@@ -53,10 +53,13 @@ def sniff_delimited(path):
 
 
 def _kinds(line, delimiter, decimal):
-    """['n' (number) / 't' (text)] for every non-empty field of a line."""
+    """['n' (number) / 't' (text) / 'e' (empty)] for every field of a line."""
     fields = line.split() if delimiter is None else line.split(delimiter)
     out = []
-    for f in (f.strip().strip('"') for f in fields if f.strip()):
+    for f in (f.strip().strip('"') for f in fields):
+        if not f:
+            out.append("e")                      # an empty cell keeps its column (comparison with the next line)
+            continue
         try:
             float(f.replace(",", ".") if decimal == "," else f)
             out.append("n")
@@ -71,8 +74,10 @@ def _has_header(first_line, delimiter, decimal, second_line=None):
     kinds = _kinds(first_line, delimiter, decimal)
     if not kinds or "t" not in kinds:
         return not kinds
-    if second_line is not None and "n" in kinds and kinds == _kinds(second_line, delimiter, decimal):
-        return False
+    if second_line is not None and "n" in kinds:
+        other = _kinds(second_line, delimiter, decimal)
+        if len(other) == len(kinds) and all(a == b or "e" in (a, b) for a, b in zip(kinds, other, strict=False)):
+            return False                        # the same kinds of cells (an empty cell fits any kind)
     return True
 
 

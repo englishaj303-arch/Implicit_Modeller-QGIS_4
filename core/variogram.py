@@ -69,6 +69,8 @@ def experimental_variogram(points, values, lag, nlags, tolerance=None, cancelled
         values = [values[i] for i in idx]
         n = len(points)
     tol = lag / 2.0 if tolerance is None else tolerance
+    if not (math.isfinite(tol) and 0 < tol <= lag):
+        raise ValueError("The lag tolerance must be between 0 and the lag.")
     hmax = lag * nlags + tol
     sums = [0.0] * nlags
     dsum = [0.0] * nlags

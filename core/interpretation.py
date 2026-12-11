@@ -112,10 +112,10 @@ def resample_line(points, step, max_points=MAX_LINE_POINTS):
         return [tuple(p) for p in points]
     if not (step > 0 and math.isfinite(step)):
         raise ValueError("The spacing of the control points must be positive.")
-    length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+    length = sum(math.dist(a, b) for a, b in zip(points, points[1:], strict=False))
     step = max(step, length / max(1, max_points - len(points)))        # never more than max_points
     out = [tuple(points[0])]
-    for a, b in zip(points, points[1:]):
+    for a, b in zip(points, points[1:], strict=False):
         d = math.dist(a, b)
         n = max(1, int(math.ceil(d / step)))
         for k in range(1, n + 1):

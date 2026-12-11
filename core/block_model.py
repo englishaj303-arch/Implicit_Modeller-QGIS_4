@@ -158,7 +158,7 @@ def update_tonnage(model, density=None):
     a = model.attributes
     if density is not None:
         a["density"] = [float(density)] * len(a["active"])
-    a["tonnage"] = [vol * f * d if act else 0.0 for act, f, d in zip(a["active"], a["volume_fraction"], a["density"])]
+    a["tonnage"] = [vol * f * d if act else 0.0 for act, f, d in zip(a["active"], a["volume_fraction"], a["density"], strict=False)]
 
 
 def compute_visible(model, active_only=True, attr=None, vmin=None, vmax=None, slice_axis=None, slice_index=0):
@@ -249,7 +249,7 @@ def build_display_mesh(model, visible, colors, wireframe=False):
         seen = set()
         for q in quads:
             ids = [corner(*c) for c in q[:4]]
-            for a, b in zip(ids, ids[1:] + ids[:1]):
+            for a, b in zip(ids, ids[1:] + ids[:1], strict=False):
                 key = (a, b) if a < b else (b, a)
                 if key not in seen:
                     seen.add(key)
@@ -414,7 +414,7 @@ def assign_dominant(model, attr, labels, owners):
     n = model.grid.total_blocks
     col = model.attributes.setdefault(attr, [""] * n)
     votes = {}
-    for lab, idx in zip(labels, owners):
+    for lab, idx in zip(labels, owners, strict=False):
         d = votes.setdefault(idx, {})
         d[lab] = d.get(lab, 0) + 1
     for idx, d in votes.items():
@@ -429,7 +429,7 @@ def assign_inside(model, attr, name, inside, owners, min_fraction=0.5):
     col = model.attributes.setdefault(attr, [""] * n)
     frac = model.attributes.setdefault(attr + "_fraction", [0.0] * n)
     hit, total = {}, {}
-    for flag, idx in zip(inside, owners):
+    for flag, idx in zip(inside, owners, strict=False):
         total[idx] = total.get(idx, 0) + 1
         if flag:
             hit[idx] = hit.get(idx, 0) + 1
@@ -452,13 +452,13 @@ def clip_blocks(model, selected, owners, keep_selected=True):
     Returns (blocks removed, blocks kept); tonnage is recalculated."""
     a = model.attributes
     hit, total = {}, {}
-    for flag, idx in zip(selected, owners):
+    for flag, idx in zip(selected, owners, strict=False):
         total[idx] = total.get(idx, 0) + 1
         if flag:
             hit[idx] = hit.get(idx, 0) + 1
     removed = kept = 0
     for idx, t in total.items():
-        share = hit.get(idx, 0) / t
+        share = min(1.0, max(0.0, hit.get(idx, 0) / t))
         keep = share if keep_selected else 1.0 - share
         if keep <= 1e-12:
             a["active"][idx] = False

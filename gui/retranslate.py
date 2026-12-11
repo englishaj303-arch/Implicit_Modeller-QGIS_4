@@ -2,7 +2,8 @@
 
 The first time a widget is seen its English text / tooltip is stored in a dynamic property; every later call
 translates from that stored text, so switching back and forth never loses the original."""
-from qgis.PyQt.QtWidgets import QAbstractButton, QComboBox, QGroupBox, QLabel, QTabWidget, QWidget
+from qgis.PyQt.QtWidgets import (QAbstractButton, QComboBox, QGroupBox, QLabel, QLineEdit, QTabWidget,
+                                 QWidget)
 
 from ..core.i18n import tr
 from .accordion import _Header
@@ -26,10 +27,17 @@ def _english(widget, prop, current):
 
 
 def retranslate_widgets(root):
+    title = root.windowTitle()
+    if title or root.property("_en_title") is not None:
+        root.setWindowTitle(tr(_english(root, "_en_title", title)))
     for w in root.findChildren(QWidget):
         tip = w.toolTip()
         if tip or w.property("_en_tip") is not None:
             w.setToolTip(tr(_english(w, "_en_tip", tip)))
+        if isinstance(w, QLineEdit):
+            hint = w.placeholderText()
+            if hint or w.property("_en_hint") is not None:
+                w.setPlaceholderText(tr(_english(w, "_en_hint", hint)))
         if w.property(SKIP):
             continue
         if isinstance(w, _Header):

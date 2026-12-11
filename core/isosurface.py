@@ -185,10 +185,10 @@ def smooth_mesh(verts, tris, iterations=10, lam=0.5, mu=-0.53, max_move=None, ke
                 break
             d = (v0 - v1) / area
             normals = meshquery.vertex_normals(pos, tris)
-            pos = [(p[0] + d * nrm[0], p[1] + d * nrm[1], p[2] + d * nrm[2]) for p, nrm in zip(pos, normals)]
+            pos = [(p[0] + d * nrm[0], p[1] + d * nrm[1], p[2] + d * nrm[2]) for p, nrm in zip(pos, normals, strict=False)]
     if max_move is not None and max_move > 0:
         limited = []
-        for p, q in zip(verts, pos):
+        for p, q in zip(verts, pos, strict=False):
             dx, dy, dz = q[0] - p[0], q[1] - p[1], q[2] - p[2]
             dist = math.sqrt(dx * dx + dy * dy + dz * dz)
             if dist > max_move:
@@ -198,7 +198,7 @@ def smooth_mesh(verts, tris, iterations=10, lam=0.5, mu=-0.53, max_move=None, ke
         pos = limited
     info["volume_after"] = meshquery.signed_volume(pos, tris)
     info["volume_change"] = (info["volume_after"] - v0) / v0 if abs(v0) > 1e-18 else 0.0
-    info["max_move"] = max(math.dist(p, q) for p, q in zip(verts, pos))
+    info["max_move"] = max(math.dist(p, q) for p, q in zip(verts, pos, strict=False))
     info["iterations"] = iterations
     return pos, info
 

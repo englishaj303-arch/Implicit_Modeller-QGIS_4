@@ -6,15 +6,15 @@ colours...) are separate: they live in the JSON file of the Save / Open buttons.
 import os
 
 from qgis.core import QgsSettings
-from qgis.PyQt.QtCore import QLocale
-from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtCore import QLocale, QUrl
+from qgis.PyQt.QtGui import QColor, QDesktopServices
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                  QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..core import accel
 from ..core.i18n import LANGUAGES, get_language, set_language, tr, tr_msg
 from .combo_i18n import add_item, ctext, select_value
-from .common import guard
+from .common import UserError, guard
 from .retranslate import mark_dynamic
 
 PREFIX = "ImplicitModeller/"
@@ -46,6 +46,9 @@ def resolve_language(code):
         locale = str(QgsSettings().value("locale/userLocale", "") or QLocale().name())
         code = "cs" if locale.lower().startswith("cs") else "en"
     return code if code in LANGUAGES else "en"
+
+
+HELP_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "HELP.md")      # next to the plugin
 
 
 class SettingsMixin:
@@ -85,6 +88,14 @@ class SettingsMixin:
             self._store("last_dir", self._last_dir)
 
     # ------------------------------------------------------------ UI
+    @guard
+    def on_open_help(self):
+        """Opens the user guide shipped with the plugin."""
+        if not os.path.isfile(HELP_PATH):
+            raise UserError("The help file HELP.md was not found in the plugin folder: %s" % HELP_PATH)
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(HELP_PATH)):
+            self.msg("HELP.md could not be opened automatically - open it from: %s" % HELP_PATH, "Warning")
+
     def _build_settings_tab(self):
         page = QWidget()
         outer = QVBoxLayout(page)
@@ -147,6 +158,18 @@ class SettingsMixin:
         self.set_success.toggled.connect(lambda on: self._store("show_success", on))
         f.addRow(self.set_success)
         outer.addWidget(msgs)
+
+        helpbox = QGroupBox("Help")
+        hv = QVBoxLayout(helpbox)
+        hlabel = QLabel("The user guide (HELP.md) describes every card, the supported data formats and a recommended "
+                        "workflow.")
+        hlabel.setWordWrap(True)
+        hv.addWidget(hlabel)
+        open_help = QPushButton("Open Help")
+        open_help.setToolTip("Opens HELP.md (in English) in the program your system uses for Markdown files")
+        open_help.clicked.connect(lambda checked=False: self.on_open_help())
+        hv.addWidget(open_help)
+        outer.addWidget(helpbox)
 
         maint = QGroupBox("Maintenance")
         v = QVBoxLayout(maint)

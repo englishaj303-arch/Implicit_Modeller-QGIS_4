@@ -2,6 +2,7 @@
 import bisect
 import math
 
+from . import assays as assaylib
 from .util import Cancelled, to_float
 
 
@@ -49,7 +50,7 @@ class Trajectory:
 
     @staticmethod
     def _advance(p, t1, t2, dmd):
-        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(t1, t2))))
+        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(t1, t2, strict=False))))
         beta = math.acos(dot)
         # a turn of ~180 degrees between two stations is physically impossible (damaged data): tan(beta / 2) would
         # explode, so such a segment is treated as straight instead of throwing the hole out of the model
@@ -84,13 +85,23 @@ class Trajectory:
 
 
 class DrillholeData:
-    """Unified internal data model: collar, survey, geology/assay intervals."""
+    """Unified internal data model: collar, survey, geology/assay intervals.
 
-    def __init__(self):
+    Several analytes (Au, Ag, Cu ...) can be loaded at once: `analytes` maps the element name to its intervals
+    [(hid, from, to, value)], `assays` is always the active one (switch with use_analyte, no reloading). Text results
+    ('<0.01', 'ND') are converted by the DetectionPolicy in `policy`; the from / to intervals are checked for overlaps
+    and gaps (`interval_reports`)."""
+
+    def __init__(self, policy=None):
         self.collars = {}      # hid -> (x, y, z)
         self.surveys = {}      # hid -> [(depth, dip, az)]
         self.geology = []      # [(hid, from, to, label)]
-        self.assays = []       # [(hid, from, to, value)]
+        self.assays = []       # [(hid, from, to, value)] of the active analyte
+        self.analytes = {}     # name -> [(hid, from, to, value)]
+        self.analyte_counts = {}   # name -> counts of what was read (see assays.KIND_ORDER)
+        self.assay_name = ""   # the active analyte
+        self.policy = policy or assaylib.DetectionPolicy()
+        self.interval_reports = {}   # "Geology" / "Assay" -> assays.check_intervals result (before any resolving)
         self.trajectories = {}
         self.warnings = []
         self.lithologies = []  # order of first occurrence
@@ -126,15 +137,29 @@ class DrillholeData:
         if bad:
             self.warnings.append("Survey: %d invalid rows skipped" % bad)
 
+    def _interval(self, hid, f, t):
+        """(hid, from, to) of a valid interval, 'bad' for an unusable one; a reversed interval is swapped (counted)."""
+        f, t = to_float(f), to_float(t)
+        if hid is None or str(hid).strip() == "" or f is None or t is None:
+            return "bad"
+        swapped = f > t
+        if swapped:
+            f, t = t, f
+        if t - f <= 0:
+            return "bad"
+        return str(hid).strip(), f, t, swapped
+
     def _load_intervals(self, rows, numeric, name):
+        """Geology (text) or single assay (numeric) intervals; the checks and the resolving are done by the caller."""
         out, bad, reversed_ = [], 0, 0
         for hid, f, t, val in rows:
-            f, t = to_float(f), to_float(t)
-            if hid is None or f is None or t is None:
+            iv = self._interval(hid, f, t)
+            if iv == "bad":
                 bad += 1
                 continue
+            hid, f, t, swapped = iv
             if numeric:
-                val = to_float(val)
+                val, _kind = assaylib.parse_value(val, self.policy)
                 if val is None:
                     bad += 1
                     continue
@@ -143,29 +168,86 @@ class DrillholeData:
                     bad += 1
                     continue
                 val = str(val).strip()
-            if f > t:
-                reversed_ += 1
-                f, t = t, f
-            if t - f <= 0:
-                bad += 1
-                continue
-            out.append((str(hid).strip(), f, t, val))
+            reversed_ += swapped
+            out.append((hid, f, t, val))
         if bad:
             self.warnings.append("%s: %d invalid intervals (empty values, From = To) skipped" % (name, bad))
         if reversed_:
             self.warnings.append("%s: %d intervals had From > To (swapped)" % (name, reversed_))
         return out
 
+    def _finish_table(self, name, intervals):
+        """Reports the overlaps and gaps of a table and resolves the overlaps as the policy says."""
+        rep = assaylib.check_intervals(intervals)
+        self.interval_reports[name] = rep
+        if rep["overlaps"]:
+            self.warnings.append("%s: %d overlapping intervals in %d holes (%.4g m in total)"
+                                 % (name, rep["overlaps"], len({r[0] for r in rep["rows"] if r[1] == "overlap"}),
+                                    rep["overlap_length"]))
+        if rep["gaps"]:
+            self.warnings.append("%s: %d gaps (missing intervals) between samples, %.4g m in total"
+                                 % (name, rep["gaps"], rep["gap_length"]))
+        intervals, changed = assaylib.resolve_overlaps(intervals, self.policy.overlaps)
+        if changed:
+            self.warnings.append("%s: %d overlapping intervals %s" % (
+                name, changed, "trimmed" if self.policy.overlaps == "trim" else "removed (the later one)"))
+        return intervals
+
     def load_geology(self, rows):
-        self.geology = self._load_intervals(rows, False, "Geology")
+        self.geology = self._finish_table("Geology", self._load_intervals(rows, False, "Geology"))
         seen = []
         for _, _, _, lith in self.geology:
             if lith not in seen:
                 seen.append(lith)
         self.lithologies = seen
 
-    def load_assays(self, rows):
-        self.assays = self._load_intervals(rows, True, "Assay")
+    def add_analyte(self, name, rows, check=True):
+        """Reads one analyte from rows (hid, from, to, value) - values may be text ('<0.01', 'ND') - and makes it
+        the active one when it is the first. check=False skips the interval check (the intervals were checked with
+        another analyte of the same table). Returns the number of intervals kept."""
+        out, counts, bad, reversed_ = [], assaylib.new_counts(), 0, 0
+        for hid, f, t, raw in rows:
+            iv = self._interval(hid, f, t)
+            if iv == "bad":
+                bad += 1
+                continue
+            hid, f, t, swapped = iv
+            val, kind = assaylib.parse_value(raw, self.policy)
+            counts[kind] += 1
+            if val is None:
+                continue
+            reversed_ += swapped
+            out.append((hid, f, t, val))
+        if check:
+            if bad:
+                self.warnings.append("Assay: %d invalid intervals (empty values, From = To) skipped" % bad)
+            if reversed_:
+                self.warnings.append("Assay: %d intervals had From > To (swapped)" % reversed_)
+            out = self._finish_table("Assay", out)
+        else:
+            out, _changed = assaylib.resolve_overlaps(out, self.policy.overlaps)
+        for template, args in assaylib.count_messages(name, counts, self.policy):
+            self.warnings.append(template % args)
+        self.analytes[name] = out
+        self.analyte_counts[name] = counts
+        if not self.assay_name or self.assay_name not in self.analytes:
+            self.use_analyte(name)
+        return len(out)
+
+    def use_analyte(self, name):
+        """Makes a loaded analyte the active one (the one `assays` refers to)."""
+        if name not in self.analytes:
+            raise ValueError("Element %s is not loaded." % name)
+        self.assay_name = name
+        self.assays = self.analytes[name]
+
+    def analyte_names(self):
+        return list(self.analytes)
+
+    def load_assays(self, rows, name="Assay"):  # noqa: DEAD002
+        """One analyte from rows (hid, from, to, value) - the single-element form of add_analyte."""
+        self.analytes, self.analyte_counts, self.assay_name = {}, {}, ""
+        self.add_analyte(name, rows)
 
     # ---------- validace a desurvey ---------------------------------------
     def validate(self):
@@ -193,9 +275,10 @@ class DrillholeData:
         for h, _, t, _ in self.geology:
             if h in md:
                 md[h] = max(md[h], t)
-        for h, _, t, _ in self.assays:
-            if h in md:
-                md[h] = max(md[h], t)
+        for items in (self.analytes.values() if self.analytes else [self.assays]):
+            for h, _, t, _ in items:
+                if h in md:
+                    md[h] = max(md[h], t)
         return md
 
     def desurvey(self, dip_negative_down=True, progress=None, cancelled=None):
@@ -221,7 +304,7 @@ class DrillholeData:
             if tr is None:
                 continue
             pts = tr.path_between(f, t)
-            for a, b in zip(pts, pts[1:]):
+            for a, b in zip(pts, pts[1:], strict=False):
                 segs.append((a, b, val))
         return segs
 

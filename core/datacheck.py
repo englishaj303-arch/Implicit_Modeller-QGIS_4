@@ -14,7 +14,7 @@ REQUIRED = {
     "Collar": (("HoleID", False), ("X", True), ("Y", True), ("Z", True)),
     "Survey": (("HoleID", False), ("Depth", True), ("Dip", True), ("Azimuth", True)),
     "Geology": (("HoleID", False), ("From", True), ("To", True), ("Lithology", False)),
-    "Assay": (("HoleID", False), ("From", True), ("To", True), ("Assay", True)),
+    "Assay": (("HoleID", False), ("From", True), ("To", True), ("Assay", False)),   # text such as <0.01 is allowed
     "Topography": (("X", True), ("Y", True), ("Z", True)),
 }
 

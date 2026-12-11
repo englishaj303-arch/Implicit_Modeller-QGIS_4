@@ -561,7 +561,7 @@ class Viewer3D(QWidget):
         P = self._project([lab[0] for lab in self.labels], B)
         p.setPen(QColor(255, 255, 255) if self.dark else QColor(0, 0, 0))
         p.setFont(QFont("Sans", 7))
-        for pt, (_, text) in zip(P, self.labels):
+        for pt, (_, text) in zip(P, self.labels, strict=False):
             if pt:
                 p.drawText(QPointF(pt[0] + 3, pt[1] - 3), text)
 
@@ -634,7 +634,7 @@ class Viewer3D(QWidget):
         P = self._project(self._digit, B)
         p.setPen(QPen(QColor(255, 140, 0), 2))
         pts = [q for q in P if q]
-        for a, b in zip(pts, pts[1:]):
+        for a, b in zip(pts, pts[1:], strict=False):
             p.drawLine(QPointF(a[0], a[1]), QPointF(b[0], b[1]))
         p.setBrush(QColor(255, 255, 0))
         for q in pts:
@@ -764,7 +764,7 @@ class Viewer3D(QWidget):
             best, bd = None, snap_px * snap_px
             for o in pick_objs:
                 P = self._project(o.verts, B)
-                for v, q in zip(o.verts, P):
+                for v, q in zip(o.verts, P, strict=False):
                     if q is None:
                         continue
                     d = (q[0] - sx) ** 2 + (q[1] - sy) ** 2

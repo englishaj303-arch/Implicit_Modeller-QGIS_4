@@ -18,7 +18,7 @@ class SectionData:
         self.samples = samples        # [(u, x, y, ztop)]
         self.zbottom = zbottom
         self._cum = [0.0]
-        for a, b in zip(trace, trace[1:]):
+        for a, b in zip(trace, trace[1:], strict=False):
             self._cum.append(self._cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
 
     @property
@@ -101,7 +101,7 @@ def build_section(name, trace, depth, color, topo=None, max_samples=300):
     if len(clean) < 2:
         raise ValueError("A section needs at least two different points.")
     cum = [0.0]
-    for a, b in zip(clean, clean[1:]):
+    for a, b in zip(clean, clean[1:], strict=False):
         cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
     total = cum[-1]
     step = total / max_samples
@@ -202,6 +202,8 @@ def _plane_segments(np, V, T, strip, size):
     A key identifies the mesh edge that is cut, so the segments of neighbouring triangles join exactly."""
     u0, _u1, a, b = strip
     length = math.hypot(b[0] - a[0], b[1] - a[1])
+    if length <= 0:
+        return [], {}                              # a zero length part of the trace has no plane
     dx, dy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
     nx, ny = -dy, dx
     eps = 1e-9 * size
@@ -234,7 +236,7 @@ def _plane_segments(np, V, T, strip, size):
         eu, ez = np.concatenate(ents_u), np.concatenate(ents_z)
         order = np.argsort(et, kind="stable")
         et, ek, eu, ez = et[order], ek[order], eu[order], ez[order]
-        for k, uu, zz in zip(ek.tolist(), eu.tolist(), ez.tolist()):
+        for k, uu, zz in zip(ek.tolist(), eu.tolist(), ez.tolist(), strict=False):
             points[k] = (uu, zz)
         keys = ek.tolist()
         for i in range(0, len(keys) - 1, 2):
@@ -311,7 +313,11 @@ def clip_polygon_u(poly, lo, hi):
         return out
 
     def cut_at(value):
-        return lambda p, q: (value, p[1] + (q[1] - p[1]) * (value - p[0]) / (q[0] - p[0]))
+        def cut(p, q):
+            span = q[0] - p[0]
+            t = 0.0 if abs(span) < 1e-15 else (value - p[0]) / span      # the points differ in u whenever this is called
+            return value, p[1] + (q[1] - p[1]) * t
+        return cut
 
     poly = clip(poly, lambda p: p[0] >= lo, cut_at(lo))
     if poly:
@@ -325,7 +331,7 @@ def clip_polygon_u(poly, lo, hi):
 def clip_polyline_u(points, lo, hi):
     """Pieces of a polyline [(u, z)] inside lo <= u <= hi: [[(u, z), ...]]."""
     pieces, cur = [], []
-    for p, q in zip(points, points[1:]):
+    for p, q in zip(points, points[1:], strict=False):
         t0, t1 = 0.0, 1.0
         du = q[0] - p[0]
         if abs(du) < 1e-15:

@@ -58,7 +58,7 @@ def linear_fit(xs, ys):
         return None
     mx, my = math.fsum(xs) / n, math.fsum(ys) / n
     sxx = math.fsum((x - mx) ** 2 for x in xs)
-    sxy = math.fsum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    sxy = math.fsum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=False))
     syy = math.fsum((y - my) ** 2 for y in ys)
     if sxx < 1e-300:
         return None
@@ -76,7 +76,7 @@ def boxplot_stats(values, top_cut=None, mode="cap"):
     q1, med, q3 = percentile(vals, 25), percentile(vals, 50), percentile(vals, 75)
     iqr = q3 - q1
     lo_fence, hi_fence = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-    inside = [v for v in vals if lo_fence <= v <= hi_fence]
+    inside = [v for v in vals if lo_fence <= v <= hi_fence] or vals          # never empty (guards rounding)
     return {"q1": q1, "median": med, "q3": q3, "whisker_low": inside[0], "whisker_high": inside[-1],
             "outliers": [v for v in vals if v < lo_fence or v > hi_fence], "mean": math.fsum(vals) / len(vals),
             "count": len(vals)}

@@ -95,7 +95,7 @@ class RBFSystem:
                 rr = A[r]
                 f = rr[c] / pc
                 if f != 0.0:
-                    rr[c:] = [a - f * b for a, b in zip(rr[c:], tail)]
+                    rr[c:] = [a - f * b for a, b in zip(rr[c:], tail, strict=False)]
             if progress and c % 8 == 0:
                 progress(c / m)
         sol = [[0.0] * m for _ in range(k)]

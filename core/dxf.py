@@ -139,7 +139,7 @@ def read_dxf(path, progress=None, cancelled=None):
                 elif code == 20:
                     ys.append(_num(val))
             if len(xs) >= 2:
-                res.polylines.append([(x, y, elev) for x, y in zip(xs, ys)])
+                res.polylines.append([(x, y, elev) for x, y in zip(xs, ys, strict=False)])
         elif typ == "POLYLINE":
             flags = 0
             m = nn = 0
@@ -181,8 +181,10 @@ def read_dxf(path, progress=None, cancelled=None):
                     for b in range(nn if nc else nn - 1):
                         a2, b2 = (a + 1) % m, (b + 1) % nn
                         q = (ids[a * nn + b], ids[a2 * nn + b], ids[a2 * nn + b2], ids[a * nn + b2])
-                        res.triangles.append((q[0], q[1], q[2]))
-                        res.triangles.append((q[0], q[2], q[3]))
+                        if len({q[0], q[1], q[2]}) == 3:                  # welded / collapsed corners give no triangle
+                            res.triangles.append((q[0], q[1], q[2]))
+                        if len({q[0], q[2], q[3]}) == 3:
+                            res.triangles.append((q[0], q[2], q[3]))
             else:
                 pts = [p for _, p, _ in verts]
                 if len(pts) >= 2:

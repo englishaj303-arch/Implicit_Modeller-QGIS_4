@@ -64,9 +64,12 @@ def _norm(text):
     return text.replace("\\", "/").lower()
 
 
-def _find_loaded(path):
+def find_loaded_layer(path):
     """A layer of the project that already uses this file (so it is not loaded twice), or None."""
-    variants = {_norm(os.path.abspath(path)), _norm(Path(path).resolve().as_uri())}
+    try:
+        variants = {_norm(os.path.abspath(path)), _norm(Path(path).resolve().as_uri())}
+    except (OSError, ValueError):                 # an unreachable network path, an odd file name
+        variants = {_norm(os.path.abspath(path))}
     for lyr in QgsProject.instance().mapLayers().values():
         src = _norm(lyr.source())
         if "layername=" in src:
@@ -117,7 +120,7 @@ def open_file_as_layer(path, kind, parent=None):
     low = _norm(path)
     ext = os.path.splitext(low)[1]
     if ext not in SHEET_EXT:
-        loaded = _find_loaded(path)
+        loaded = find_loaded_layer(path)
         if loaded is not None:
             return loaded
     base = os.path.basename(path)

@@ -6,6 +6,10 @@ coordinates."""
 import math
 
 
+def _hexcolor(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(c))) for c in rgb)
+
+
 def _fmt(v):
     return "%.6f" % v
 
@@ -30,13 +34,13 @@ def wkt_polygon(exterior, holes=()):
 
 
 def _area(poly):
-    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(poly, poly[1:] + poly[:1])) / 2.0
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(poly, poly[1:] + poly[:1], strict=False)) / 2.0
 
 
 def _inside(point, poly):
     x, y = point
     hit = False
-    for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]):
+    for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1], strict=False):
         if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
             hit = not hit
     return hit
@@ -73,24 +77,21 @@ def profile_layers(section, profile, bodies, ties, bends, vexag=1.0, origin=(0.0
     def xy(u, z):
         return ox + u, oy + (z - zb) * vexag
 
-    def hexcolor(rgb):
-        return "#%02x%02x%02x" % tuple(max(0, min(255, int(c))) for c in rgb)
-
     polygons, lines = [], []
     top = [xy(u, zt) for u, _x, _y, zt in section.samples]
     frame = top + [xy(section.samples[-1][0], zb), xy(0.0, zb)]
-    polygons.append((wkt_polygon(frame), {"name": section.name, "kind": "section", "color": hexcolor(section.color)}))
+    polygons.append((wkt_polygon(frame), {"name": section.name, "kind": "section", "color": _hexcolor(section.color)}))
     for u0, z0, u1, z1, rgb in blocks:
         polygons.append((wkt_polygon([xy(u0, z0), xy(u1, z0), xy(u1, z1), xy(u0, z1)]),
-                         {"name": "block", "kind": "block", "color": hexcolor(rgb)}))
+                         {"name": "block", "kind": "block", "color": _hexcolor(rgb)}))
     for name, rgb, fills, _lines in bodies:
         for exterior, holes in group_rings(fills):
             polygons.append((wkt_polygon([xy(*p) for p in exterior], [[xy(*p) for p in h] for h in holes]),
-                             {"name": name, "kind": "body", "color": hexcolor(rgb)}))
+                             {"name": name, "kind": "body", "color": _hexcolor(rgb)}))
     lines.append((wkt_linestring(top), {"name": "topography", "kind": "topography", "color": "#000000"}))
     for u0, z0, u1, z1, rgb in profile:
         lines.append((wkt_linestring([xy(u0, z0), xy(u1, z1)]), {"name": "drillhole", "kind": "drillhole",
-                                                                  "color": hexcolor(rgb)}))
+                                                                 "color": _hexcolor(rgb)}))
     ztop = max(p[3] for p in section.samples)
     for u in bends:
         lines.append((wkt_linestring([xy(u, zb), xy(u, ztop)]), {"name": "bend", "kind": "bend", "color": "#808080"}))
@@ -104,7 +105,7 @@ def plan_layers(section, crossings):
 
     crossings: [(x, y, label)]. Returns {'line': (wkt, attrs), 'points': [(wkt, attrs)]}."""
     line = (wkt_linestring([(p[0], p[1]) for p in section.trace]),
-            {"name": section.name, "kind": "trace", "color": "#%02x%02x%02x" % tuple(section.color), "length": section.length})
+            {"name": section.name, "kind": "trace", "color": _hexcolor(section.color), "length": section.length})
     points = [(wkt_point(x, y), {"name": label, "kind": "crossing", "color": "#c800c8", "length": 0.0})
               for x, y, label in crossings]
     return {"line": line, "points": points}

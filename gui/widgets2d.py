@@ -112,7 +112,7 @@ class SectionView(_Themed):
         s = self.section
         p.setPen(fg)
         poly = [self._pt(u, zt) for u, _, _, zt in s.samples] + [self._pt(s.samples[-1][0], s.zbottom),
-                                                                   self._pt(0, s.zbottom)]
+                                                                 self._pt(0, s.zbottom)]
         c = QColor(*s.color)
         c.setAlpha(70)
         p.setBrush(QBrush(c))
@@ -130,7 +130,7 @@ class SectionView(_Themed):
         # topography
         p.setPen(QPen(fg, 2))
         pts = [self._pt(u, zt) for u, _, _, zt in s.samples]
-        for a, b in zip(pts, pts[1:]):
+        for a, b in zip(pts, pts[1:], strict=False):
             p.drawLine(a, b)
         self._draw_markers(p)
         # drillholes
@@ -473,6 +473,8 @@ class ChartCanvas(_Themed):
             series, xlabel, ylabel, title, vlines, _y2 = self.data
             pts = [p for sr in series if sr.get("axis", 1) == 1 for p in sr["points"]]
             allx = [p[0] for sr in series for p in sr["points"]] + [v[0] for v in vlines]
+            if not pts:                                       # only second axis series: use them for the left scale
+                pts = [p for sr in series for p in sr["points"]]
             if not pts or not allx:
                 return None
             ys = [p[1] for p in pts]
@@ -549,7 +551,7 @@ class ChartCanvas(_Themed):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(228, 26, 28, 130))
             stride = max(1, len(xs) // 20000)      # draw at most ~20,000 points (performance)
-            for x, y in zip(xs[::stride], ys[::stride]):
+            for x, y in zip(xs[::stride], ys[::stride], strict=False):
                 p.drawEllipse(QPointF(X(x), Y(y)), 2.6, 2.6)
             if fit:
                 slope, icpt, r2 = fit
@@ -600,7 +602,7 @@ class ChartCanvas(_Themed):
                     p.drawEllipse(QPointF(X(x), fy(y)), 3.2, 3.2)
             else:
                 p.setPen(QPen(col, 2))
-                for a, b in zip(pts, pts[1:]):
+                for a, b in zip(pts, pts[1:], strict=False):
                     p.drawLine(QPointF(X(a[0]), fy(a[1])), QPointF(X(b[0]), fy(b[1])))
             if sr.get("label"):
                 p.setPen(QPen(col, 2))

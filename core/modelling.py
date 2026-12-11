@@ -152,7 +152,7 @@ def compute_fields(items, K, label_fn, grid, topo_fn, max_n, smoothing, progress
             vals = system.evaluate_many(nodes)
             for c in range(K):
                 col, vc = F[c], vals[c]
-                for q, v in zip(idx, vc):
+                for q, v in zip(idx, vc, strict=False):
                     col[q] = v
         if progress:
             progress(0.4 + 0.5 * (k + 1) / nz)
@@ -228,7 +228,7 @@ def stratigraphic_fields(samples, order, bounds, topo_fn, ztop, resolution, smoo
         elif k == n - 1:
             g = [-v for v in F[n - 2]]
         else:
-            g = [min(a, -b) for a, b in zip(F[k], F[k - 1])]
+            g = [min(a, -b) for a, b in zip(F[k], F[k - 1], strict=False)]
         G.append(g)
     return grid, G
 
@@ -293,7 +293,7 @@ def build_indicator_bodies(items, thresholds_labels, bounds, topo_fn, ztop, reso
     F = compute_fields(items, len(fns), lambda tag, k: fns[k](tag), grid, topo_fn, max_n, smoothing,
                        _sub(progress, 0.0, 0.85), cancelled, extra)
     out, warns = [], []
-    for (name, _), g in zip(thresholds_labels, F):
+    for (name, _), g in zip(thresholds_labels, F, strict=False):
         if cancelled and cancelled():
             raise Cancelled()
         finalize(g, grid, topo_fn)
@@ -368,7 +368,7 @@ def clip_mesh(verts, tris, keep_flags):
     if len(keep_flags) != len(tris):
         raise ValueError("clip_mesh: one flag per triangle is required.")
     remap, new_verts, new_tris = {}, [], []
-    for flag, tri in zip(keep_flags, tris):
+    for flag, tri in zip(keep_flags, tris, strict=False):
         if not flag:
             continue
         row = []

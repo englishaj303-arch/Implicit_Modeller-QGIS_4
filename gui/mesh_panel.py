@@ -43,7 +43,7 @@ class MeshQualityMixin:
         f.addRow("Mesh", self.mesh_combo)
         f.addRow(self.mesh_highlight)
         f.addRow(self._btn("Check Mesh", self.on_mesh_check, "Shows the report in the Tables tab and marks the "
-                                                              "problem places in the 3D scene"))
+                           "problem places in the 3D scene"))
         f.addRow(self.mesh_fill)
         f.addRow(self.mesh_orient)
         f.addRow(self.mesh_degenerate)
@@ -157,6 +157,9 @@ class MeshQualityMixin:
 
     @guard
     def on_mesh_clear(self):
+        if not any(o.group == DIAGNOSTIC_GROUP for o in self.viewer.objects):
+            self.msg("There are no highlights to clear.", "Info")
+            return
         self.viewer.remove_group(DIAGNOSTIC_GROUP)
         self._refresh_lists()
 

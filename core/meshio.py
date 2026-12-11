@@ -105,10 +105,19 @@ def _read_obj(path, _progress, cancelled):
 
 
 # ---------------------------------------------------------------- STL
+def _read_bounded(path, limit=None):
+    """The whole file as bytes, refused when it is larger than the limit (no size check the file could outgrow)."""
+    limit = MAX_MESH_BYTES if limit is None else limit
+    with open(path, "rb") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("The file is larger than %d MB - import refused." % (limit // 1024 // 1024))
+    return data
+
+
 def _read_stl(path, _progress, cancelled):
     res = DxfResult()
-    with open(path, "rb") as fh:
-        data = fh.read()
+    data = _read_bounded(path)
     weld = _Dedup(res)
     binary = False
     if len(data) >= 84:
@@ -180,8 +189,7 @@ def _ply_header(data):
 
 def _read_ply(path, _progress, cancelled):
     res = DxfResult()
-    with open(path, "rb") as fh:
-        data = fh.read()
+    data = _read_bounded(path)
     fmt, elements, pos = _ply_header(data)
     total = sum(e[1] for e in elements)
     if total > len(data):                               # every element needs at least one byte
