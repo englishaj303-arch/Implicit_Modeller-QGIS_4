@@ -61,3 +61,6 @@ class ImplicitModellerPlugin:
             self.window.close()
             self.window.deleteLater()
             self.window = None
+        with contextlib.suppress(ImportError):
+            from .gui import file_loader
+            file_loader.cleanup_temp_files()     # the CSV copies of sheets that were read without GDAL

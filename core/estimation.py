@@ -216,9 +216,10 @@ def _weights_value(d2_list, vals, power):
     if d2_list[nearest] < 1e-18:
         return vals[nearest]
     half = power / 2.0
+    dmin = d2_list[nearest]
     sw = swz = 0.0
     for d2, v in zip(d2_list, vals, strict=False):
-        w = 1.0 / (d2 ** half)
+        w = (dmin / d2) ** half              # weights relative to the nearest sample: no overflow / underflow to 0
         sw += w
         swz += w * v
     return swz / sw
@@ -314,7 +315,9 @@ def _estimate_numpy(np, centers, block_dom, samples, power, radius, min_n, max_n
         ok = np.isfinite(d2k)
         cnt = ok.sum(axis=1)
         safe = np.where(ok, np.maximum(d2k, 1e-18), 1.0)
-        w = np.where(ok, 1.0 / safe ** (power / 2.0), 0.0)
+        dmin = np.where(ok, safe, np.inf).min(axis=1, keepdims=True)
+        dmin = np.where(np.isfinite(dmin), dmin, 1.0)
+        w = np.where(ok, (dmin / safe) ** (power / 2.0), 0.0)        # relative to the nearest: no overflow
         sw = w.sum(axis=1)
         est = (w * np.where(ok, vk, 0.0)).sum(axis=1) / np.where(sw > 0, sw, 1.0)
         masked = np.where(ok, d2k, np.inf)

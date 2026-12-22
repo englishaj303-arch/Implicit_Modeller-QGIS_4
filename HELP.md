@@ -1,6 +1,6 @@
 # Implicit Modeller - User Guide
 
-Plugin for QGIS 4 - version 0.8.5 - from importing data to working with every card
+Plugin for QGIS 4 - version 0.8.7 - from importing data to working with every card
 
 ## 1. What the plugin does and what you need
 
@@ -16,8 +16,11 @@ estimation** and **2D sections** from drillhole data and topography. It works in
 * **Sample data** are in `sample_data/` (36 holes, 5 units, topography): `collar.csv`, `survey.csv`, `geology.csv`,
   `assay.csv`, `topo.csv`.
 
-> **Important:** the plugin does **not transform coordinate systems**. All input data must use the same CRS. If the CRS
-> of a layer differs from the project CRS, the plugin only shows a warning.
+> **Coordinate systems:** the model works in the **project CRS**. With **Reproject inputs to the project CRS** (Data card,
+> on by default) a layer whose CRS differs from the project CRS is transformed when it is read: the collar X / Y, the
+> topography points, a DEM raster (every grid node is looked up in the raster) and a point cloud. X / Y fields of a table
+> are taken to be in the CRS of the layer; tables without a CRS (for example a CSV) are not changed. With the option
+> switched off only a warning is shown. Wireframe files (DXF, OBJ, STL, PLY) carry no CRS and are used as they are.
 
 ## 2. The window
 
@@ -33,7 +36,8 @@ Wireframing, Geological Models, Block Models, Charts, Settings*.
 | **Charts** | histogram, scatter, box plot, cumulative curve, grade-tonnage, variogram |
 | **Tables** | result tables (statistics, composites, mesh quality report, resource summary, block table) |
 
-Messages and warnings appear in the QGIS message bar. The language (English / Czech / automatic) and the look (light /
+Messages and warnings appear in the QGIS message bar. While a calculation runs in the background, the status line
+shows the progress and **the estimated remaining time** ("about 2 min 10 s left"); the Cancel button stops it. The language (English / Czech / automatic) and the look (light /
 dark theme, background colour) are set in the **Settings** card.
 
 3D controls: **left button** rotates, **right / middle button** (or Ctrl + left) pans, the **wheel** zooms, a **double
@@ -56,9 +60,14 @@ or opening the settings as JSON.
 ### 3.2 Supported formats
 
 * **Tables / drillhole data / points:** CSV, TSV, TXT, DAT, XYZ, Excel (.xlsx, .xlsm, .xls), OpenDocument (.ods),
-  GeoJSON, GeoPackage, Shapefile, DBF, SQLite (including layer tables without geometry).
+  GeoJSON, GeoPackage, Shapefile, DBF, SQLite (including layer tables without geometry). Many GDAL builds lack the
+  `.xls` driver: then `.ods` is read by the plugin itself and `.xls` through the Python package `xlrd` (if it is
+  installed; otherwise save the sheet as `.xlsx` or `.csv`). The chosen sheet is read through a temporary CSV copy that is
+  deleted when the plugin is unloaded.
 * **Topography:** DEM rasters (GeoTIFF, ASC, IMG), **LAS/LAZ** point clouds (the layer index must be finished and the
-  number of points is limited), point layers or tables (X/Y/Z fields or geometry).
+  number of points is limited), point layers or tables (X/Y/Z fields or geometry). A point cloud is exported in the
+  background (the button can cancel it) with `QgsPointCloudLayerExporter` (QGIS 3.28 or newer); an index that is not
+  finished yet is reported instead of failing.
 * **Wireframes / surfaces:** DXF (ASCII), OBJ, STL (ASCII and binary), PLY (ASCII and binary). Binary DXF is not
   supported (save as ASCII DXF). A DXF file is limited to 100 MB.
 
@@ -157,8 +166,11 @@ a nearest chain, or along the main direction. The section bends at every hole.
 The model is built from the lithology intervals of the holes (a cumulative indicator RBF with an isosurface).
 
 1. Order the units in **Chronology** by dragging - **youngest at the top**, oldest at the bottom.
-2. Set **Resolution** (grid coarseness), **Smoothing** (RBF smoothing) and **Mesh smoothing** (None / Light / Medium /
-   Strong - smoothing of the body surface that keeps the volume).
+2. Set **Resolution** (grid coarseness), **Smoothing** (RBF smoothing), **Mesh smoothing** (None / Light / Medium /
+   Strong - smoothing of the body surface that keeps the volume) and the **RBF solver**: *Global* uses one dense system
+   (the data are thinned to a few hundred or thousand points), *Local (partition of unity)* splits the data into
+   overlapping patches of about 250 points that are solved separately and blended - tens of thousands of points can be
+   used without thinning them hard. *Automatic* switches to the local solver above about 1,500 control points.
 3. **Build Model** creates the unit bodies clipped by the topography.
 
 Also in the card:

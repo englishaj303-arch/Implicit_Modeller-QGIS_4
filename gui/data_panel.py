@@ -7,7 +7,7 @@ import os
 
 from qgis.core import QgsMessageLog, QgsProject, QgsRasterLayer, QgsVectorLayer
 from qgis.PyQt.QtCore import QTimer
-from qgis.PyQt.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
                                  QLabel, QMessageBox, QPushButton, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import datacheck
@@ -122,6 +122,14 @@ class DataPanelMixin:
         row.addWidget(self._btn("Check Inputs", self.on_check_inputs,
                                 "Checks the required fields of all selected tables before a calculation"))
         lay.addLayout(row)
+        self.crs_reproject = self._reg("crs.reproject", QCheckBox("Reproject inputs to the project CRS"))
+        self.crs_reproject.setChecked(True)
+        self.crs_reproject.setToolTip("A layer with a coordinate system other than the project's is transformed when it "
+                                      "is read (collar X / Y, topography points, DEM, point cloud). X / Y fields of a "
+                                      "table are taken to be in the CRS of the layer; tables without a CRS are not "
+                                      "changed. Switched off, only a warning is shown.")
+        self.crs_reproject.toggled.connect(lambda _=False: self._data_schedule())
+        lay.addWidget(self.crs_reproject)
         self.data_cards = {}
         for key, title in (("topo", "Topography"), ("collar", "Collar"), ("survey", "Survey"), ("geology", "Geology"),
                            ("assay", "Assay"), ("mesh", "Wireframes / Surfaces"), ("block", "Block Model")):
@@ -203,14 +211,26 @@ class DataPanelMixin:
         mapping = {slot: combo.field_name() for slot, combo in self._data_role_slots()[role].items()}
         return [self._issue_text(i) for i in datacheck.check_mapping(role, mapping, numeric, check_types)]
 
-    def _crs_warning(self, layer):
+    def _crs_differs(self, layer):
         if layer is None:
             return None
         crs, prj = layer.crs(), QgsProject.instance().crs()
-        if crs.isValid() and prj.isValid() and crs != prj:
-            return tr_msg("CRS %s differs from the project CRS %s (coordinates are not transformed)."
-                          % (crs.authid(), prj.authid()))
-        return None
+        return (crs, prj) if crs.isValid() and prj.isValid() and crs != prj else None
+
+    def _crs_warning(self, layer):
+        """A warning text when the CRS differs and the layer is not reprojected, else None."""
+        pair = self._crs_differs(layer)
+        if pair is None or self.crs_reproject.isChecked():
+            return None
+        return tr_msg("CRS %s differs from the project CRS %s (coordinates are not transformed)."
+                      % (pair[0].authid(), pair[1].authid()))
+
+    def _crs_info(self, layer):
+        """A note for the card when the layer is reprojected to the project CRS."""
+        pair = self._crs_differs(layer)
+        if pair is None or not self.crs_reproject.isChecked():
+            return None
+        return tr_msg("Reprojected from %s to the project CRS %s." % (pair[0].authid(), pair[1].authid()))
 
     def _drill_warnings_for(self, role):
         d = self.drill
@@ -252,6 +272,9 @@ class DataPanelMixin:
         crs = self._crs_warning(layer)
         if crs:
             warnings.append(crs)
+        note = self._crs_info(layer)
+        if note:
+            info += "\n" + note
         if self.topo is not None:
             info += "\n" + tr_msg("Surface: %d x %d nodes" % (self.topo.nx, self.topo.ny))
             card.set_state("warn" if warnings else "ok", info, warnings)
@@ -274,9 +297,13 @@ class DataPanelMixin:
             if layer.featureCount() == 0:
                 warnings.append(tr("The layer has no records."))
         warnings += self._mapping_issues(role)
-        crs = self._crs_warning(layer) if isinstance(layer, QgsVectorLayer) and layer.isSpatial() else None
+        spatial = isinstance(layer, QgsVectorLayer) and layer.isSpatial()
+        crs = self._crs_warning(layer) if spatial else None
         if crs:
             warnings.append(crs)
+        note = self._crs_info(layer) if spatial else None
+        if note:
+            info += "\n" + note
         d = self.drill
         loaded = None
         if d is not None:
@@ -336,9 +363,9 @@ class DataPanelMixin:
             self.on_import_wireframe()
 
     # ------------------------------------------------------------ checks
-    def _read_tipped(self, layer, names, numeric_flags):
+    def _read_tipped(self, layer, names, numeric_flags, xy=None):
         """`_read`, plus a tip in the message bar when a numeric column holds text such as '1,5' or '1 200'."""
-        rows = self._read(layer, names)
+        rows = self._read(layer, names, xy)
         tips = []
         for i, (name, must_be_numeric) in enumerate(zip(names, numeric_flags, strict=False)):
             if not must_be_numeric or name in (GEOM_X, GEOM_Y, GEOM_Z):

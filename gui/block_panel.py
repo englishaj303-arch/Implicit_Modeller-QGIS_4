@@ -434,13 +434,14 @@ class BlockModelMixin:
                 raise UserError("The chronology contains fewer than two lithologies.")
             res, smooth = ctext(self.res_combo), self.smooth_combo.currentData()
             controls = self._interp_controls(order)
+            rbf_mode = self.rbf_combo.currentData() or "auto"
 
             def work(progress, cancelled):
                 b = d.bounds()
                 diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
                 samples = d.sample_geology(max(0.5, diag / 150.0), allowed=set(order))
                 clf = modelling.StratigraphicClassifier(samples, order, b, res, smooth, cancelled=cancelled,
-                                                        controls=controls)
+                                                        controls=controls, rbf_mode=rbf_mode)
                 pts, owners = bm.sub_points(model, sub)
                 labels = clf.classify(pts, progress=progress, cancelled=cancelled)
                 bm.assign_dominant(model, "lithology", labels, owners)

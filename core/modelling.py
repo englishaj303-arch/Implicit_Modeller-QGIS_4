@@ -16,7 +16,7 @@ import math
 from . import accel
 from . import interpretation, meshquery
 from .isosurface import marching_tetrahedra, smooth_mesh, tidy_mesh
-from .rbf import RBFSystem
+from .rbf import make_rbf
 from .util import Cancelled
 
 RESOLUTIONS = {
@@ -100,7 +100,22 @@ def thin_points(items, cell, max_n):
         if len(out) <= max_n:
             return out
         cell *= 1.25
-    return out[:max_n]
+    step = -(-len(out) // max_n)                    # still too many (more labels than max_n): an even stride, not the head
+    return out[::step]
+
+
+LARGE_FACTOR = 6                   # with the partition of unity RBF this many times more control points are kept
+RBF_MODES = ("auto", "global", "local")
+
+
+def thin_for_rbf(labelled, diag, max_n, rbf_mode, n_extra):
+    """Thins the labelled data for the RBF. 'global' keeps the old limit (one dense system); 'auto' and 'local' keep
+    many more points (a finer cell, a much higher limit) because the partition of unity RBF does not need them thinned."""
+    if rbf_mode not in RBF_MODES:
+        raise ValueError("Unknown RBF mode: %r (allowed: %s)" % (rbf_mode, ", ".join(RBF_MODES)))
+    if rbf_mode == "global":
+        return thin_points(labelled, diag / 60.0, max(8, max_n - n_extra))
+    return thin_points(labelled, diag / 120.0, max(8, max_n * LARGE_FACTOR - n_extra))
 
 
 def merge_controls(thinned, extra, scale):
@@ -115,7 +130,8 @@ def merge_controls(thinned, extra, scale):
     return kept + [(tuple(p), tuple(labs)) for p, labs in extra]
 
 
-def compute_fields(items, K, label_fn, grid, topo_fn, max_n, smoothing, progress=None, cancelled=None, extra=None):
+def compute_fields(items, K, label_fn, grid, topo_fn, max_n, smoothing, progress=None, cancelled=None, extra=None,
+                   rbf_mode="auto"):
     """items: [((x,y,z), tag)]; label_fn(tag, k) -> ±1. Returns K flat fields F_k.
 
     extra: [((x,y,z), [K labels])] control points from the interpretation (labels may be 0 = on the surface); they are
@@ -126,11 +142,11 @@ def compute_fields(items, K, label_fn, grid, topo_fn, max_n, smoothing, progress
     diag = math.sqrt((grid.nx * grid.sx) ** 2 + (grid.ny * grid.sy) ** 2 + (grid.nz * grid.sz) ** 2)
     # thinning is done by the label vector (not by the raw value) so the algorithm always terminates
     labelled = [(p, tuple(label_fn(tag, k) for k in range(K))) for p, tag in items]
-    thinned = thin_points(labelled, diag / 60.0, max(8, max_n - len(extra)))
+    thinned = thin_for_rbf(labelled, diag, max_n, rbf_mode, len(extra))
     thinned = merge_controls(thinned, extra, grid.scale)
     pts = [grid.norm(p) for p, _ in thinned]
     cols = [[labs[k] for _, labs in thinned] for k in range(K)]
-    system = RBFSystem(pts, cols, smoothing, _sub(progress, 0.0, 0.4), cancelled)
+    system = make_rbf(pts, cols, smoothing, _sub(progress, 0.0, 0.4), cancelled, rbf_mode)
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     heights = grid.topo_heights(topo_fn)
     F = [[-1.0] * grid.size for _ in range(K)]
@@ -203,7 +219,7 @@ def make_topo_fn(topo, collars_z):
 
 
 def stratigraphic_fields(samples, order, bounds, topo_fn, ztop, resolution, smoothing,
-                         progress=None, cancelled=None, controls=None):
+                         progress=None, cancelled=None, controls=None, rbf_mode="auto"):
     """Returns (grid, [G_0..G_n-1]) - implicit fields of the unit bodies, youngest first.
 
     controls: interpretation items (see core/interpretation.py) used as extra control points."""
@@ -220,7 +236,7 @@ def stratigraphic_fields(samples, order, bounds, topo_fn, ztop, resolution, smoo
         raise ValueError("The drillhole samples contain fewer than two units from the chronology.")
     extra = _controls_for_order(controls_with_step(controls, bounds), order)
     F = compute_fields(items, n - 1, lambda tag, k: 1.0 if tag <= k else -1.0,
-                       grid, topo_fn, max_n, smoothing, progress, cancelled, extra)
+                       grid, topo_fn, max_n, smoothing, progress, cancelled, extra, rbf_mode)
     G = []
     for k in range(n):
         if k == 0:
@@ -258,13 +274,13 @@ def _controls_for_order(controls, order, step=None):
 
 
 def build_stratigraphic_model(samples, order, bounds, topo_fn, ztop, resolution="Medium", smoothing=1e-3,
-                              progress=None, cancelled=None, mesh_smooth=0, controls=None):
+                              progress=None, cancelled=None, mesh_smooth=0, controls=None, rbf_mode="auto"):
     """-> ([(unit, verts, tris)], warnings). controls: interpretation items used as extra control points."""
-    if resolution not in RESOLUTIONS:
+    if not isinstance(resolution, tuple) and resolution not in RESOLUTIONS:
         resolution = "Medium"
     order = _unique(order)
     grid, G = stratigraphic_fields(samples, order, bounds, topo_fn, ztop, resolution, smoothing,
-                                   _sub(progress, 0.0, 0.85), cancelled, controls_with_step(controls, bounds))
+                                   _sub(progress, 0.0, 0.85), cancelled, controls, rbf_mode)
     out, warns = [], []
     for k, g in enumerate(G):
         if cancelled and cancelled():
@@ -282,16 +298,17 @@ def build_stratigraphic_model(samples, order, bounds, topo_fn, ztop, resolution=
 
 
 def build_indicator_bodies(items, thresholds_labels, bounds, topo_fn, ztop, resolution="Medium",
-                           smoothing=1e-3, progress=None, cancelled=None, mesh_smooth=0, extra=None):
+                           smoothing=1e-3, progress=None, cancelled=None, mesh_smooth=0, extra=None,
+                           rbf_mode="auto"):
     """General bodies: items [(p, tag)], thresholds_labels [(name, label_fn(tag)->±1)].
     Used for a single lithology as well as for grade shells. extra: [((x,y,z), [label per body])] control points."""
-    if resolution not in RESOLUTIONS:
+    if not isinstance(resolution, tuple) and resolution not in RESOLUTIONS:
         resolution = "Medium"
     cells, max_n = limits(resolution)
     grid = Grid(bounds, cells, ztop)
     fns = [f for _, f in thresholds_labels]
     F = compute_fields(items, len(fns), lambda tag, k: fns[k](tag), grid, topo_fn, max_n, smoothing,
-                       _sub(progress, 0.0, 0.85), cancelled, extra)
+                       _sub(progress, 0.0, 0.85), cancelled, extra, rbf_mode)
     out, warns = [], []
     for (name, _), g in zip(thresholds_labels, F, strict=False):
         if cancelled and cancelled():
@@ -313,11 +330,11 @@ class StratigraphicClassifier:
     Used by the block model to assign lithology to block centres without building a grid first."""
 
     def __init__(self, samples, order, bounds, resolution="Medium", smoothing=1e-3, progress=None, cancelled=None,
-                 controls=None):
+                 controls=None, rbf_mode="auto"):
         self.order = _unique(order)
         if len(self.order) < 2:
             raise ValueError("The chronology must contain at least two units.")
-        _, max_n = limits(resolution if resolution in RESOLUTIONS else "Medium")
+        _, max_n = limits(resolution if isinstance(resolution, tuple) or resolution in RESOLUTIONS else "Medium")
         idx = {name: i for i, name in enumerate(self.order)}
         items = [(p, idx[lith]) for p, lith in samples if lith in idx]
         if len({t for _, t in items}) < 2:
@@ -328,11 +345,11 @@ class StratigraphicClassifier:
         k = len(self.order) - 1
         labelled = [(p, tuple(1.0 if t <= j else -1.0 for j in range(k))) for p, t in items]
         extra = _controls_for_order(controls_with_step(controls, bounds), self.order)
-        thinned = thin_points(labelled, self.scale / 60.0, max(8, max_n - len(extra)))
+        thinned = thin_for_rbf(labelled, self.scale, max_n, rbf_mode, len(extra))
         thinned = merge_controls(thinned, extra, self.scale)
         pts = [self._norm(p) for p, _ in thinned]
         cols = [[labs[j] for _, labs in thinned] for j in range(k)]
-        self.system = RBFSystem(pts, cols, smoothing, _sub(progress, 0.0, 1.0), cancelled)
+        self.system = make_rbf(pts, cols, smoothing, _sub(progress, 0.0, 1.0), cancelled, rbf_mode)
 
     def _norm(self, p):
         return ((p[0] - self.cx) / self.scale, (p[1] - self.cy) / self.scale, (p[2] - self.cz) / self.scale)

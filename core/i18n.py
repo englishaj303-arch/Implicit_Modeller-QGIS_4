@@ -66,6 +66,9 @@ def tr(text):
     return _catalog.get(text, text)
 
 
+MAX_TEMPLATE_TEXT = 400        # longer messages are only translated when they match the catalog exactly
+
+
 def tr_msg(text):
     """Translation of an already formatted message (see the module docstring)."""
     if _lang == "en" or not text:
@@ -73,6 +76,8 @@ def tr_msg(text):
     hit = _catalog.get(text)
     if hit is not None:
         return hit
+    if len(text) > MAX_TEMPLATE_TEXT:
+        return text                                   # templates are for short messages (and bound the regex work)
     for rx, fmt in _templates:
         m = rx.match(text)
         if m:

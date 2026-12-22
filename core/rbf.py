@@ -4,6 +4,11 @@ Two implementations of the same mathematics:
   * NumPy (if available and enabled): np.linalg.solve + vectorised evaluation,
   * pure Python: Gaussian elimination with pivoting (fallback, no dependencies).
 One factorisation serves several right-hand sides (several implicit fields).
+
+For large data sets the dense system (n x n) is too expensive. PartitionRBF splits the data into overlapping boxes
+(patches) of a few hundred points, solves a small RBF in each and blends the local fits with compactly supported
+Wendland weights that sum to one (partition of unity method). The cost grows linearly with the number of points
+and no aggressive thinning of the data is needed. `make_rbf` chooses between the two.
 """
 from math import dist
 from operator import mul
@@ -48,7 +53,10 @@ class RBFSystem:
         A[n:, :n] = A[:n, n:].T
         B = np.zeros((n + 4, k))
         B[:n, :] = np.asarray(rhs_columns, dtype=float).T
-        sol = np.linalg.solve(A, B)
+        try:
+            sol = np.linalg.solve(A, B)
+        except np.linalg.LinAlgError:                       # (nearly) singular: degenerate points, take the least squares one
+            sol = np.linalg.lstsq(A, B, rcond=None)[0]
         if not np.all(np.isfinite(sol)):
             raise ValueError("non-finite solution")
         self._np = np
@@ -108,6 +116,19 @@ class RBFSystem:
         self.poly = [s[n:] for s in sol]
 
     # ------------------------------------------------------------ evaluation
+    def evaluate_array(self, X):
+        """NumPy array (m, K) of the values at the array of nodes X (m, 3), or None when NumPy is not used."""
+        np = self._np
+        if np is None:
+            return None
+        chunk = max(1, 3_000_000 // (self.n * 3))
+        out = np.empty((len(X), self.k))
+        for s in range(0, len(X), chunk):
+            Xc = X[s:s + chunk]
+            D = np.sqrt(((Xc[:, None, :] - self._P[None, :, :]) ** 2).sum(axis=2))
+            out[s:s + chunk] = D @ self._W + self._poly[0] + Xc @ self._poly[1:4]
+        return out
+
     def evaluate(self, x, y, z):
         """Values of all K fields at one point."""
         return [col[0] for col in self.evaluate_many([(x, y, z)])]
@@ -137,3 +158,174 @@ class RBFSystem:
                 a = self.poly[c]
                 res[c].append(sum(map(mul, self.w[c], rs)) + a[0] + a[1] * node[0] + a[2] * node[1] + a[3] * node[2])
         return res
+
+
+# ================================================================ partition of unity for large data sets
+GLOBAL_COMFORT = 1500               # up to this many points one dense system is used (seconds with NumPy)
+GLOBAL_COMFORT_PYTHON = 400         # without NumPy a dense system is slow (n^3 in pure Python)
+LOCAL_TARGET = 250                  # points per patch (the same with and without NumPy: the same model either way)
+OVERLAP = 1.6                       # a patch reaches 60 % beyond its cell
+MIN_LOCAL = 24
+MAX_LOCAL_FACTOR = 4
+
+
+def wendland(r):
+    """Wendland C2 weight (1 - r)^4 (4 r + 1) for r < 1, else 0 (r may be a number or a NumPy array)."""
+    np = accel.np_or_none()
+    if np is not None and hasattr(r, "shape"):
+        q = np.clip(1.0 - r, 0.0, None)
+        return q ** 4 * (4.0 * r + 1.0)
+    return (1.0 - r) ** 4 * (4.0 * r + 1.0) if r < 1.0 else 0.0
+
+
+def _cells(points, target):
+    """Boxes (lo, hi) of the leaf cells of a median split of the points (at most `target` points per cell)."""
+    lo0 = [min(p[i] for p in points) for i in range(3)]
+    hi0 = [max(p[i] for p in points) for i in range(3)]
+    leaves, stack = [], [(list(range(len(points))), lo0, hi0)]
+    while stack:
+        idx, lo, hi = stack.pop()
+        axis = max(range(3), key=lambda a: hi[a] - lo[a])
+        if len(idx) <= target or hi[axis] - lo[axis] <= 1e-12:
+            leaves.append((lo, hi))
+            continue
+        idx.sort(key=lambda i: points[i][axis])
+        mid = len(idx) // 2
+        cut = 0.5 * (points[idx[mid - 1]][axis] + points[idx[mid]][axis])
+        left_hi, right_lo = list(hi), list(lo)
+        left_hi[axis], right_lo[axis] = cut, cut
+        stack.append((idx[:mid], lo, left_hi))
+        stack.append((idx[mid:], right_lo, hi))
+    return leaves
+
+
+class PartitionRBF:
+    """Partition of unity RBF with the same interface as RBFSystem (k, n, evaluate, evaluate_many)."""
+
+    def __init__(self, points, rhs_columns, smoothing=1e-3, progress=None, cancelled=None, target=None):
+        if len(points) < 4:
+            raise ValueError("At least 4 control points are needed for an implicit model.")
+        np = accel.np_or_none()
+        self.points = points
+        self.n = len(points)
+        self.k = len(rhs_columns)
+        self._np = np
+        target = target or LOCAL_TARGET
+        cells = _cells(points, target)
+        self.centers, self.halves, self.systems = [], [], []
+        total = len(cells)
+        for done, (lo, hi) in enumerate(cells):
+            if cancelled and cancelled():
+                raise Cancelled()
+            centre = [(a + b) / 2.0 for a, b in zip(lo, hi, strict=False)]
+            half = [max((b - a) / 2.0, 1e-9) * OVERLAP for a, b in zip(lo, hi, strict=False)]
+            members = self._members(centre, half, target)
+            if len(members) < min(MIN_LOCAL, self.n):                    # a sparse area: widen the patch
+                for _ in range(12):
+                    half = [h * 1.3 for h in half]
+                    members = self._members(centre, half, target)
+                    if len(members) >= min(MIN_LOCAL, self.n):
+                        break
+            system = RBFSystem([points[i] for i in members], [[col[i] for i in members] for col in rhs_columns],
+                               smoothing, None, cancelled)
+            self.centers.append(centre)
+            self.halves.append(half)
+            self.systems.append(system)
+            if progress:
+                progress((done + 1) / total)
+        self._C = self._H = None
+        if np is not None:
+            self._C = np.asarray(self.centers, dtype=float)
+            self._H = np.asarray(self.halves, dtype=float)
+
+    @property
+    def patches(self):
+        return len(self.systems)
+
+    def _members(self, centre, half, target):
+        """Indices of the points inside the patch box; the nearest ones (box metric) when there are too many."""
+        scored = []
+        for i, p in enumerate(self.points):
+            r = max(abs(p[0] - centre[0]) / half[0], abs(p[1] - centre[1]) / half[1], abs(p[2] - centre[2]) / half[2])
+            if r <= 1.0:
+                scored.append((r, i))
+        cap = MAX_LOCAL_FACTOR * target
+        if len(scored) > cap:
+            scored = sorted(scored)[:cap]
+        return [i for _, i in scored]
+
+    # ------------------------------------------------------------ evaluation
+    def evaluate(self, x, y, z):
+        return [col[0] for col in self.evaluate_many([(x, y, z)])]
+
+    def evaluate_many(self, nodes):
+        """nodes: [(x, y, z)] -> K lists of values (one per field)."""
+        if not nodes:
+            return [[] for _ in range(self.k)]
+        np = self._np
+        if np is not None:
+            try:
+                out = self._evaluate_numpy(np, np.asarray(nodes, dtype=float))
+                return [out[:, c].tolist() for c in range(self.k)]
+            except Exception as exc:  # noqa: BLE001 - fallback: pure Python
+                accel.note_fallback("partition RBF evaluate", exc)
+                self._np = None
+        return self._evaluate_python(nodes)
+
+    def _evaluate_numpy(self, np, X):
+        out = np.empty((len(X), self.k))
+        chunk = max(1, 400000 // max(1, self.patches))
+        for s in range(0, len(X), chunk):
+            Xc = X[s:s + chunk]
+            r = (np.abs(Xc[:, None, :] - self._C[None, :, :]) / self._H[None, :, :]).max(axis=2)    # (m, patches)
+            w = wendland(r)
+            total = w.sum(axis=1)
+            outside = total <= 1e-12                                       # beyond every patch: widen around the nearest
+            if outside.any():
+                rmin = r[outside].min(axis=1, keepdims=True)
+                w[outside] = wendland(r[outside] / (2.0 * np.maximum(rmin, 1e-9)))
+                total = w.sum(axis=1)
+            num = np.zeros((len(Xc), self.k))
+            for j in np.nonzero((w > 0).any(axis=0))[0]:
+                rows = np.nonzero(w[:, j] > 0)[0]
+                vals = self.systems[j].evaluate_array(Xc[rows])
+                num[rows] += w[rows, j, None] * vals
+            out[s:s + chunk] = num / total[:, None]
+        return out
+
+    def _evaluate_python(self, nodes):
+        res = [[] for _ in range(self.k)]
+        for node in nodes:
+            ws = []
+            for c, h in zip(self.centers, self.halves, strict=False):
+                r = max(abs(node[0] - c[0]) / h[0], abs(node[1] - c[1]) / h[1], abs(node[2] - c[2]) / h[2])
+                ws.append(r)
+            rmin = min(ws)
+            if rmin >= 1.0:
+                scale = 2.0 * max(rmin, 1e-9)
+                weights = [wendland(r / scale) for r in ws]
+            else:
+                weights = [wendland(r) for r in ws]
+            total = sum(weights)
+            acc = [0.0] * self.k
+            for w, system in zip(weights, self.systems, strict=False):
+                if w > 0.0:
+                    vals = system.evaluate(*node)
+                    for c in range(self.k):
+                        acc[c] += w * vals[c]
+            for c in range(self.k):
+                res[c].append(acc[c] / total)
+        return res
+
+
+def make_rbf(points, rhs_columns, smoothing=1e-3, progress=None, cancelled=None, mode="auto"):
+    """The RBF for the points: a dense RBFSystem for modest data, a PartitionRBF for large data.
+
+    mode: 'global' (always dense), 'local' (always partition of unity), 'auto' (partition of unity above
+    GLOBAL_COMFORT points)."""
+    if mode not in ("auto", "global", "local"):
+        raise ValueError("Unknown RBF mode: %r (allowed: auto, global, local)" % (mode,))
+    limit = GLOBAL_COMFORT if accel.np_or_none() is not None else GLOBAL_COMFORT_PYTHON
+    if mode == "local" or (mode == "auto" and len(points) > limit):
+        return PartitionRBF(points, rhs_columns, smoothing, progress, cancelled)
+    return RBFSystem(points, rhs_columns, smoothing, progress, cancelled)

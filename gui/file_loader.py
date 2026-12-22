@@ -1,13 +1,15 @@
 """Opening data files as QGIS layers: delimited text, Excel / OpenDocument sheets, GeoJSON, GeoPackage, Shapefile,
 DBF, DEM rasters and point clouds. Everything goes through QGIS's own providers (no extra dependencies)."""
 import os
+import tempfile
 from pathlib import Path
 
-from qgis.core import QgsPointCloudLayer, QgsProject, QgsRasterLayer, QgsVectorLayer
+from qgis.core import Qgis, QgsMessageLog, QgsPointCloudLayer, QgsProject, QgsRasterLayer, QgsVectorLayer
 from qgis.PyQt.QtWidgets import QInputDialog
 
-from ..core import tableio
-from ..core.i18n import tr
+from ..core import spreadsheet, tableio
+from ..core.i18n import tr, tr_msg
+from . import qgis_compat
 from .common import UserError
 
 TEXT_EXT = {".csv", ".tsv", ".txt", ".dat", ".xyz", ".pts"}
@@ -89,11 +91,66 @@ def _checked(layer, what, path):
     return layer
 
 
+_temp = None                      # the folder of the CSV copies of sheets that GDAL cannot read (removed at unload)
+FALLBACK_DRIVERS = {".xls": "XLS", ".ods": "ODS"}
+
+
+def cleanup_temp_files():
+    """Removes the temporary CSV copies (called when the plugin is unloaded)."""
+    global _temp
+    if _temp is not None:
+        _temp.cleanup()
+        _temp = None
+
+
+def _temp_dir():
+    global _temp
+    if _temp is None:
+        _temp = tempfile.TemporaryDirectory(prefix="implicit_modeller_")
+    return _temp.name
+
+
+def _open_sheet_without_gdal(path, ext, parent):
+    """.ods in pure Python, .xls through xlrd: the chosen sheet becomes a temporary CSV file read as a text table.
+    Used when this GDAL has no ODS / XLS driver (the XLS driver is often missing)."""
+    base = os.path.basename(path)
+    try:
+        sheets = spreadsheet.read_ods(path) if ext == ".ods" else spreadsheet.read_xls(path)
+    except spreadsheet.SpreadsheetError as exc:
+        raise UserError(tr_msg(str(exc))) from exc
+    names = [n for n, rows in sheets.items() if rows]
+    if not names:
+        raise UserError(tr("The file has no data: %s") % base)
+    sheet = names[0]
+    if len(names) > 1:
+        sheet, ok = QInputDialog.getItem(parent, tr("Select sheet"), tr("Sheet / layer in %s:") % base, names, 0, False)
+        if not ok:
+            return None
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in "%s__%s" % (os.path.splitext(base)[0], sheet))
+    csv_path = spreadsheet.write_csv(sheets[sheet], os.path.join(_temp_dir(), safe[:120] + ".csv"))
+    QgsMessageLog.logMessage("%s was read without GDAL (sheet %s, temporary copy %s)" % (base, sheet, csv_path),
+                             "Implicit Modeller", Qgis.MessageLevel.Info)
+    return _checked(QgsVectorLayer(tableio.delimited_uri(csv_path), "%s - %s" % (base, sheet), "delimitedtext"),
+                    "the sheet", path)
+
+
 def _open_table(path, parent):
     ext = os.path.splitext(path)[1].lower()
     base = os.path.basename(path)
     if ext in TEXT_EXT:
         return _checked(QgsVectorLayer(tableio.delimited_uri(path), base, "delimitedtext"), "the text table", path)
+    driver = FALLBACK_DRIVERS.get(ext)
+    if driver is not None and qgis_compat.ogr_driver_available(driver) is False:
+        return _open_sheet_without_gdal(path, ext, parent)                 # this GDAL cannot read the format at all
+    try:
+        return _open_with_ogr(path, ext, base, parent)
+    except UserError:
+        if driver is None:
+            raise
+        return _open_sheet_without_gdal(path, ext, parent)                 # GDAL has the driver but failed: try ours
+
+
+def _open_with_ogr(path, ext, base, parent):
     probe = _checked(QgsVectorLayer(path, base, "ogr"), "the data file", path)
     sheets = [parts[1] for parts in (s.split(SUBLAYER_SEPARATOR) for s in probe.dataProvider().subLayers())
               if len(parts) > 1]

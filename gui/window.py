@@ -5,10 +5,10 @@ import json
 import math
 import os
 import time
-import traceback
 from functools import partial
 
-from qgis.core import QgsApplication, QgsMessageLog, QgsPointCloudLayer, QgsProject, QgsRasterLayer
+from qgis.core import (QgsApplication, QgsFeedback, QgsMessageLog, QgsPointCloudLayer, QgsProject,
+                       QgsRasterLayer)
 from qgis.gui import QgsColorDialog
 from qgis.PyQt.QtCore import QSize, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QIcon, QPixmap
@@ -23,11 +23,14 @@ from ..core import accel
 from ..core.i18n import tr, tr_msg
 from ..core import meshio
 from ..core import assays as assaylib
+from ..core import crsrows
+from ..core.progress import EtaEstimator, format_duration
 from ..core import interpretation, modelling, stats, viewstate
 from ..core.export import write_obj
 from ..core.section import build_section
 from ..core.topography import Topography
 from ..core.util import PALETTE, category_colors, percentile, ramp_color, to_float
+from . import qgis_compat
 from .accordion import Accordion
 from .block_panel import BlockModelMixin
 from .combo_i18n import ctext, fill_combo, select_value
@@ -38,7 +41,7 @@ from .interpret_panel import InterpretationMixin
 from .mesh_panel import MeshQualityMixin
 from .section_panel import SectionToolsMixin
 from .view_panel import ViewPanelMixin
-from .common import LOG_TAG, UserError, file_errors, guard, lvl, make_spin
+from .common import LOG_TAG, UserError, call_guarded, file_errors, guard, lvl, make_spin
 from .file_loader import HELP, format_help, open_file_as_layer, table_filter, topo_filter
 from .icons import icon
 from .retranslate import mark_dynamic, retranslate_widgets
@@ -77,6 +80,8 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.sections = []          # [(SectionData, SceneObject)]
         self.lith_colors = {}
         self._task = None
+        self._on_cancel = None               # extra cancel action of the running task (e.g. QgsFeedback.cancel)
+        self._crs_announced = set()          # reprojection messages already shown (layer id, CRS pair)
         self._alive = True
         self._last_dir = ""
         self._loading_settings = True       # nothing is written to the profile while the UI is being set up
@@ -440,6 +445,14 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.mesh_smooth_combo.setToolTip("Smooths the surface of the generated bodies (Taubin smoothing: the volume "
                                           "is kept and no point moves more than half a grid cell)")
         f.addRow("Mesh smoothing", self.mesh_smooth_combo)
+        self.rbf_combo = self._reg("model.rbfmode", QComboBox())
+        fill_combo(self.rbf_combo, [("Automatic (local for large data)", "auto"), ("Global (dense, thins the data)", "global"),
+                                    ("Local (partition of unity)", "local")])
+        self.rbf_combo.setToolTip("Global: one dense RBF system, the data are thinned to a few hundred / thousand points. "
+                                  "Local: the data are split into overlapping patches solved separately and blended - "
+                                  "tens of thousands of points can be used without thinning them hard. Automatic uses "
+                                  "the local solver above about 1,500 control points.")
+        f.addRow("RBF solver", self.rbf_combo)
         lay.addWidget(box)
         lay.addWidget(self._page_clip_models())
         lay.addWidget(self._page_interpretation())
@@ -611,13 +624,17 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
                 QgsMessageLog.logMessage("message bar failed: %s" % exc, LOG_TAG, lvl("Warning"))
         QgsMessageLog.logMessage(text, LOG_TAG, lvl(level))
 
-    def _run(self, description, func, on_success):
+    def _run(self, description, func, on_success, on_cancel=None):
         if self._task is not None:
             raise UserError("Another operation is running - wait for it or cancel it with the Cancel button.")
         description = tr(description)
         task = FuncTask(description, func, lambda r: self._task_ok(on_success, r), self._task_err, self._task_cancelled)
-        task.progressChanged.connect(lambda v: self.progress.setValue(int(v)))
+        task.progressChanged.connect(self._on_task_progress)
         self._task = task
+        self._on_cancel = on_cancel
+        self._task_description = description
+        self._eta = EtaEstimator()
+        self._status_at = 0.0
         self.left.setEnabled(False)
         self.progress.setValue(0)
         self.progress.show()
@@ -626,8 +643,22 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self._t0 = time.time()
         QgsApplication.taskManager().addTask(task)
 
+    def _on_task_progress(self, value):
+        """Progress bar and the status line with the estimated remaining time (updated twice a second)."""
+        self.progress.setValue(int(value))
+        now = time.time()
+        eta = self._eta.update(value / 100.0, now)
+        if now - self._status_at < 0.5 or self._task is None:
+            return
+        self._status_at = now
+        text = "%s ... %d %%" % (self._task_description, int(value))
+        if eta is not None:
+            text += " - " + tr_msg("about %s left" % format_duration(eta))
+        self.status.setText(text)
+
     def _task_end(self):
         self._task = None
+        self._on_cancel = None
         self.left.setEnabled(True)
         self.progress.hide()
         self.btn_cancel.hide()
@@ -647,7 +678,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         if not self._alive:
             return
         self._task_end()
-        cb(result)
+        call_guarded(self, cb, result)                 # an exception in a callback must not reach QGIS
 
     def _task_err(self, exc, tb):
         if not self._alive:
@@ -668,6 +699,9 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
     def _cancel_task(self):
         if self._task is not None:
             self._task.cancel()
+            if self._on_cancel is not None:
+                with contextlib.suppress(Exception):          # a QgsFeedback that is already finished
+                    self._on_cancel()
 
     @staticmethod
     def _need(layer, what):
@@ -682,8 +716,11 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             raise UserError("Select a field: %s." % what)
         return name
 
-    def _read(self, layer, names):
-        """Rows [(values...)] from the layer; names may be <geometry X/Y/Z>."""
+    def _read(self, layer, names, xy=None):
+        """Rows [(values...)] from the layer; names may be <geometry X/Y/Z>.
+
+        xy = (i, j): the positions of the X and Y columns. When the layer has another CRS than the project and the
+        reprojection is switched on, these two columns are transformed to the project CRS."""
         geom_cols = {GEOM_X: 0, GEOM_Y: 1, GEOM_Z: 2}
         fields = layer.fields()
         idxs = [None if n in geom_cols else fields.lookupField(n) for n in names]
@@ -708,7 +745,42 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
                             break
                 row.append(geom[geom_cols[n]] if geom else None)
             out.append(tuple(row))
+        if xy is not None:
+            fn = self._xy_transform_for(layer)
+            if fn is not None:
+                out, failed = crsrows.transform_rows(out, xy[0], xy[1], fn)
+                if failed:
+                    self.msg("%d points of %s could not be transformed to the project CRS and are skipped."
+                             % (failed, layer.name()), "Warning")
         return out
+
+    def _xy_transform_for(self, layer):
+        """fn(x, y) -> project CRS for the coordinates of this layer, or None (same CRS, no CRS, switched off).
+
+        Announces the reprojection once per layer (or warns when it is switched off). Raises UserError when QGIS cannot
+        transform between the two coordinate systems."""
+        pair = self._crs_differs(layer) if hasattr(layer, "crs") else None
+        if pair is None:
+            return None
+        key = (layer.id(), pair[0].authid(), pair[1].authid(), self.crs_reproject.isChecked())
+        first = key not in self._crs_announced
+        if not self.crs_reproject.isChecked():
+            if first:
+                self.msg("CRS %s of %s differs from the project CRS %s (coordinates are not transformed - switch on "
+                         "'Reproject inputs' in the Data card)." % (pair[0].authid(), layer.name(), pair[1].authid()),
+                         "Warning")
+                self._crs_announced.add(key)
+            return None
+        prj = QgsProject.instance()
+        try:
+            fn = qgis_compat.make_xy_transform(pair[0], pair[1], prj.transformContext())
+        except qgis_compat.QgisApiError as exc:
+            raise UserError(str(exc)) from exc
+        if first and fn is not None:
+            self.msg("Layer %s: coordinates reprojected from %s to the project CRS %s." % (
+                layer.name(), pair[0].authid(), pair[1].authid()), "Info")
+            self._crs_announced.add(key)
+        return fn
 
     def _read_column(self, layer, field):
         """Numeric values of a field; text results such as '<0.01' are converted by the detection settings."""
@@ -833,29 +905,22 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
     def on_generate_topo(self):
         layer = self._need(self.topo_layer.layer(), "Topography (DEM, point cloud or point table)")
         cells = self.topo_cells.value()
-        self._warn_crs(layer)
         if isinstance(layer, QgsRasterLayer):
-            self._topo_done((self._topo_from_raster(layer, cells), 0))
+            self._topo_done((self._topo_from_raster(layer, cells, self._xy_transform_for(layer)), 0))
             return
         if isinstance(layer, QgsPointCloudLayer):
-            pts, skipped = self._points_from_pointcloud(layer, self.topo_maxpts.value()), 0
-        else:
-            pts, skipped = self._points_from_table(layer)
+            self._topo_from_pointcloud(layer, cells)
+            return
+        pts, skipped = self._points_from_table(layer)
 
         def work(progress, cancelled):
             return Topography.from_points(pts, cells, progress=progress, cancelled=cancelled), skipped
 
         self._run("Generating topography", work, self._topo_done)
 
-    def _warn_crs(self, layer):
-        crs, prj = layer.crs(), QgsProject.instance().crs()
-        if crs.isValid() and prj.isValid() and crs != prj:
-            self.msg("Layer %s has CRS %s, the project %s. The plugin does not transform coordinates - all inputs must be "
-                     "in the same CRS." % (layer.name(), crs.authid(), prj.authid()), "Warning")
-
     def _points_from_table(self, layer):
         fx, fy, fz = (self._field(self.topo_x, "X"), self._field(self.topo_y, "Y"), self._field(self.topo_z, "Z"))
-        rows = self._read(layer, [fx, fy, fz])
+        rows = self._read(layer, [fx, fy, fz], xy=(0, 1))
         pts = []
         for r in rows:
             v = [to_float(c) for c in r]
@@ -866,7 +931,11 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
                             "Check the field types (for CSV enable \"Detect field types\")." % len(pts))
         return pts, len(rows) - len(pts)
 
-    def _topo_from_raster(self, layer, cells):
+    def _topo_from_raster(self, layer, cells, fn=None):
+        """The DEM as a Topography grid. With fn (the transformation to the project CRS) the grid is laid in the project
+        CRS and every node is looked up in the raster (it is not resampled by GDAL)."""
+        if fn is not None:
+            return self._topo_from_raster_reprojected(layer, cells, fn)
         ext = layer.extent()
         w, h = ext.width(), ext.height()
         if w <= 0 or h <= 0:
@@ -892,34 +961,46 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         except ValueError as exc:
             raise UserError(str(exc)) from exc
 
-    def _points_from_pointcloud(self, layer, max_points):
-        """Points from a point cloud via QgsPointCloudLayerExporter (memory layer); at most max_points."""
+    def _topo_from_raster_reprojected(self, layer, cells, fn):
         try:
-            from qgis.core import QgsPointCloudLayerExporter     # imported here: a missing class must not crash the plugin
-            exporter = QgsPointCloudLayerExporter(layer)
-            fmt = getattr(QgsPointCloudLayerExporter, "ExportFormat", QgsPointCloudLayerExporter)
-            exporter.setFormat(fmt.Memory)
-            exporter.setAttributes([])
-            exporter.setPointsLimit(int(max_points))
-            exporter.prepareExport()
-            exporter.doExport()
-            vl = exporter.takeExportedLayer()
-        except Exception as exc:  # noqa: BLE001 - the point cloud API differs between versions; the error is shown to the user
-            QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG, lvl("Warning"))
-            raise UserError("Could not read the point cloud (%s). Try converting it to a DEM (Processing) and "
-                            "use the raster." % exc) from exc
-        if vl is None or vl.featureCount() == 0:
-            raise UserError("No points were loaded from the point cloud - wait until the layer indexing finishes "
-                            "(icon in the lower right corner of QGIS) or convert it to a DEM.")
-        pts = []
-        for feat in vl.getFeatures():
-            for pt in feat.geometry().vertices():
-                if pt.is3D() and math.isfinite(pt.z()):
-                    pts.append((pt.x(), pt.y(), pt.z()))
-                break
-        if len(pts) < 3:
-            raise UserError("The point cloud contains no usable 3D points.")
-        return pts
+            box = fn.transform.transformBoundingBox(layer.extent())
+            to_source = qgis_compat.reverse_xy(fn)
+            sample = qgis_compat.raster_sampler(layer)
+            x0, y0, dx, dy, nx, ny, z = crsrows.reproject_grid(
+                (box.xMinimum(), box.xMaximum(), box.yMinimum(), box.yMaximum()), cells, to_source, sample)
+            return Topography.from_grid(x0, y0, dx, dy, nx, ny, z)
+        except (ValueError, qgis_compat.QgisApiError) as exc:
+            raise UserError(str(exc)) from exc
+
+    def _topo_from_pointcloud(self, layer, cells):
+        """Point cloud -> topography: QgsPointCloudLayerExporter fills a memory layer in the background (it can be
+        cancelled), the points are read in the main thread and the surface is computed in a second task."""
+        fn = self._xy_transform_for(layer)
+        try:
+            exporter = qgis_compat.prepare_pointcloud_export(layer, self.topo_maxpts.value())
+        except qgis_compat.QgisApiError as exc:
+            raise UserError(tr_msg(str(exc))) from exc
+        feedback = QgsFeedback()
+
+        def export(progress, cancelled):
+            qgis_compat.run_pointcloud_export(exporter, feedback)
+            return True
+
+        def exported(_):
+            try:
+                pts, skipped = qgis_compat.layer_points(qgis_compat.take_pointcloud_layer(exporter), fn)
+            except qgis_compat.QgisApiError as exc:
+                raise UserError(tr_msg(str(exc))) from exc
+            if len(pts) < 3:
+                raise UserError("The point cloud contains no usable 3D points (wait until the layer indexing "
+                                "finishes, or convert it to a DEM).")
+
+            def surface(progress, cancelled):
+                return Topography.from_points(pts, cells, progress=progress, cancelled=cancelled), skipped
+
+            self._run("Generating topography", surface, self._topo_done)
+
+        self._run("Reading the point cloud", export, exported, on_cancel=feedback.cancel)
 
     def _topo_done(self, res):
         topo, skipped = res
@@ -1054,7 +1135,8 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         d = self._new_drill()
         d.load_collars(self._read_tipped(collar, [self._field(self.c_id, "Collar HoleID"),
                                                   self._field(self.c_x, "Collar X"), self._field(self.c_y, "Collar Y"),
-                                                  self._field(self.c_z, "Collar Z")], (False, True, True, True)))
+                                                  self._field(self.c_z, "Collar Z")], (False, True, True, True),
+                                         xy=(1, 2)))
         if not d.collars:
             raise UserError("Collar: no valid row. Check the field mapping and that the fields are numeric.")
         survey = self.survey_layer.layer()
@@ -1222,6 +1304,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             raise UserError("The chronology contains fewer than two lithologies - load Geology and press Get Data.")
         res, smooth = ctext(self.res_combo), self.smooth_combo.currentData()
         mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
+        rbf_mode = self.rbf_combo.currentData() or "auto"
         controls = self._interp_controls(order)
 
         def work(progress, cancelled):
@@ -1229,7 +1312,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
             samples = d.sample_geology(max(0.5, diag / 150.0), allowed=set(order))
             return modelling.build_stratigraphic_model(samples, order, b, topo_fn, ztop, res, smooth,
-                                                       progress, cancelled, mesh_smooth, controls)
+                                                       progress, cancelled, mesh_smooth, controls, rbf_mode)
 
         self._run("Building geological model", work, lambda r: self._show_bodies(
             "model", r[0], r[1], colors=self.lith_colors))
@@ -1243,6 +1326,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         smooth = 1e-4 if ctext(self.lw_type) == "Vein" else 1e-3
         res = ctext(self.res_combo)
         mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
+        rbf_mode = self.rbf_combo.currentData() or "auto"
         extra = self._interp_body_extra(lith, d.bounds())
 
         def work(progress, cancelled):
@@ -1250,7 +1334,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
             items = [(p, name == lith) for p, name in d.sample_geology(max(0.5, diag / 150.0))]
             return modelling.build_indicator_bodies(items, [(lith, lambda t: 1.0 if t else -1.0)], b, topo_fn, ztop,
-                                                    res, smooth, progress, cancelled, mesh_smooth, extra)
+                                                    res, smooth, progress, cancelled, mesh_smooth, extra, rbf_mode)
 
         self._run("Modelling lithology", work, lambda r: self._show_bodies("lithology", r[0], r[1],
                                                                            colors=self.lith_colors))
@@ -1272,6 +1356,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             v += step
         res = ctext(self.res_combo)
         mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
+        rbf_mode = self.rbf_combo.currentData() or "auto"
         intervals = self._ensure_analyte(d, field)
         values = [v for *_, v in intervals]
         if not any(min(values) < t <= max(values) for t in ths):
@@ -1282,7 +1367,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             items = d.sample_assays(intervals)
             spec = [("Grade ≥ %g" % t, partial(_label_ge, t)) for t in ths]
             return modelling.build_indicator_bodies(items, spec, d.bounds(), topo_fn, ztop, res, 1e-3,
-                                                    progress, cancelled, mesh_smooth)
+                                                    progress, cancelled, mesh_smooth, None, rbf_mode)
 
         def done(r):
             bodies, warns = r

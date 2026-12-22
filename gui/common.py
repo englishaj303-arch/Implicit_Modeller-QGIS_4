@@ -28,19 +28,26 @@ def file_errors():
         raise UserError("The file cannot be written: %s" % exc) from exc
 
 
+def call_guarded(win, fn, *a, **k):
+    """Calls fn(*a, **k) and turns its exceptions into message-bar messages (returns None then). Used for button
+    handlers (see guard) and for the callbacks of background tasks, whose exceptions would otherwise reach QGIS."""
+    try:
+        return fn(*a, **k)
+    except UserError as e:
+        win.msg(str(e), "Warning")
+    except Cancelled:
+        win.msg("Operation cancelled.", "Info")
+    except Exception as e:  # noqa: BLE001
+        QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG, lvl("Critical"))
+        win.msg("Unexpected error: %s (details in Log Messages > Implicit Modeller)" % e, "Critical")
+    return None
+
+
 def guard(fn):
     """Turns exceptions raised in a button handler into message-bar messages."""
     @functools.wraps(fn)
     def wrapper(self, *a, **k):
-        try:
-            return fn(self, *a, **k)
-        except UserError as e:
-            self.msg(str(e), "Warning")
-        except Cancelled:
-            self.msg("Operation cancelled.", "Info")
-        except Exception as e:  # noqa: BLE001
-            QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG, lvl("Critical"))
-            self.msg("Unexpected error: %s (details in Log Messages > Implicit Modeller)" % e, "Critical")
+        return call_guarded(self, fn, self, *a, **k)
     return wrapper
 
 
