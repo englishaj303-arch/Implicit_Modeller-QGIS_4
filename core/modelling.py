@@ -9,12 +9,17 @@ Method (indicator RBF, common in implicit modelling):
     unit; body of unit k = {f_k > 0} ∩ {f_(k-1) <= 0},
   * everything is clipped from above by the topography and the grid is closed at its edges.
 The geologist can add interpretation points and contact lines (core/interpretation.py), drawn in 2D sections, as extra
-control points. Faults are not supported - see the README.
+control points. Measured bedding orientations (core/structural.py) become gradient conditions of the RBF, so that the
+surfaces follow the dip.
+Faults (core/faults.py, youngest first) split the space into tectonic blocks: data and grid nodes are restored by the
+known offsets (blocks with an unknown offset are interpolated from their own data) and each block's field is cut by the
+fault surfaces, so that bodies end exactly on the faults.
 """
 import math
 
 from . import accel
-from . import interpretation, meshquery
+from . import faults as faultlib
+from . import interpretation, meshquery, structural
 from .isosurface import marching_tetrahedra, smooth_mesh, tidy_mesh
 from .rbf import make_rbf
 from .util import Cancelled
@@ -130,12 +135,21 @@ def merge_controls(thinned, extra, scale):
     return kept + [(tuple(p), tuple(labs)) for p, labs in extra]
 
 
+def gradient_conditions(structures, norm):
+    """[(normalised point, direction)] of the measurements for make_rbf, or None without structural data.
+
+    The normalisation must scale x, y and z equally, so that the angles are preserved."""
+    if not structures:
+        return None
+    return [(norm(m.point), t) for m in structures for t in structural.tangents(m.dip, m.dipdir)]
+
+
 def compute_fields(items, K, label_fn, grid, topo_fn, max_n, smoothing, progress=None, cancelled=None, extra=None,
-                   rbf_mode="auto"):
+                   rbf_mode="auto", structures=None, structure_weight=1.0):
     """items: [((x,y,z), tag)]; label_fn(tag, k) -> ±1. Returns K flat fields F_k.
 
     extra: [((x,y,z), [K labels])] control points from the interpretation (labels may be 0 = on the surface); they are
-    added after the thinning of the data."""
+    added after the thinning of the data. structures: [structural.Measurement] (see gradient_conditions)."""
     extra = extra or []
     if len(items) + len(extra) < 4:
         raise ValueError("Not enough data for the model (fewer than 4 samples).")
@@ -146,7 +160,8 @@ def compute_fields(items, K, label_fn, grid, topo_fn, max_n, smoothing, progress
     thinned = merge_controls(thinned, extra, grid.scale)
     pts = [grid.norm(p) for p, _ in thinned]
     cols = [[labs[k] for _, labs in thinned] for k in range(K)]
-    system = make_rbf(pts, cols, smoothing, _sub(progress, 0.0, 0.4), cancelled, rbf_mode)
+    system = make_rbf(pts, cols, smoothing, _sub(progress, 0.0, 0.4), cancelled, rbf_mode,
+                      gradient_conditions(structures, grid.norm), structure_weight)
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     heights = grid.topo_heights(topo_fn)
     F = [[-1.0] * grid.size for _ in range(K)]
@@ -173,6 +188,126 @@ def compute_fields(items, K, label_fn, grid, topo_fn, max_n, smoothing, progress
         if progress:
             progress(0.4 + 0.5 * (k + 1) / nz)
     return F
+
+
+FAULT_MARGIN = 2.0                  # grid cells: how far beyond its faults the field of a block is computed
+FAULT_EPS = 1e-6
+
+
+class FaultedInterpolant:
+    """The RBF fields of a faulted model: one per group of blocks that share data (see faults.FaultSet.group)."""
+
+    def __init__(self, fault_set, items, K, label_fn, norm, unit, scale, max_n, smoothing, progress=None,
+                 cancelled=None, extra=None, rbf_mode="auto", structures=None, structure_weight=1.0, warns=None):
+        """items: [((x, y, z), tag)]; norm(p): equal scaling of x, y, z; unit: thinning length; scale: model size."""
+        self.faults, self.norm, self.K = fault_set, norm, K
+        warns = [] if warns is None else warns
+        data, controls, measured = {}, {}, {}
+        for p, tag in items:
+            block, q = fault_set.locate(p)
+            data.setdefault(fault_set.group(block), []).append((q, tuple(label_fn(tag, k) for k in range(K))))
+        for p, labs in extra or ():
+            block, q = fault_set.locate(p)
+            controls.setdefault(fault_set.group(block), []).append((q, tuple(labs)))
+        for m in structures or ():
+            block, q = fault_set.locate(m.point)
+            measured.setdefault(fault_set.group(block), []).append(
+                structural.Measurement(q[0], q[1], q[2], m.dip, m.dipdir, m.source))
+        if not data:
+            raise ValueError("Not enough data for the model (fewer than 4 samples).")
+        self.systems, self.points = {}, {}
+        everything = [row for rows in data.values() for row in rows]
+        for done, (group, rows) in enumerate(sorted(data.items())):
+            if cancelled and cancelled():
+                raise Cancelled()
+            own = controls.get(group, [])
+            thinned = thin_for_rbf(rows, unit, max_n, rbf_mode, len(own))
+            thinned = merge_controls(thinned, own, scale)
+            self.points[group] = thinned
+            step = _sub(progress, done / len(data), (done + 1) / len(data))
+            if len({labs for _, labs in thinned}) == 1:              # one unit only: a constant field
+                self.systems[group] = None
+                continue
+            pts = [norm(p) for p, _ in thinned]
+            cols = [[labs[k] for _, labs in thinned] for k in range(K)]
+            try:
+                self.systems[group] = make_rbf(pts, cols, smoothing, step, cancelled, rbf_mode,
+                                               gradient_conditions(measured.get(group), norm), structure_weight)
+            except ValueError:
+                self.systems[group] = None
+                warns.append("A tectonic block has too little data for an implicit field: the nearest sample is used.")
+        self.everything = everything
+        self.warns = warns
+        self.spare_cell = scale / 60.0              # thinning cell for a block that has no data of its own
+
+    def _ensure(self, group):
+        """A block without any data takes the (restored) data of all blocks."""
+        if group not in self.points:
+            self.warns.append("A tectonic block has no data: it is filled from the data of the other blocks.")
+            K = self.K
+            thinned = thin_points(self.everything, max(1e-9, self.spare_cell), 600)
+            self.points[group] = thinned
+            cols = [[labs[k] for _, labs in thinned] for k in range(K)]
+            try:
+                self.systems[group] = make_rbf([self.norm(p) for p, _ in thinned], cols, 1e-3)
+            except ValueError:
+                self.systems[group] = None
+
+    def values(self, group, points):
+        """K lists of field values at restored points."""
+        self._ensure(group)
+        system = self.systems[group]
+        if system is not None:
+            return system.evaluate_many([self.norm(p) for p in points])
+        rows = self.points[group]
+        near = [min(rows, key=lambda r: math.dist(r[0], p))[1] for p in points]
+        return [[labs[k] for labs in near] for k in range(self.K)]
+
+
+def faulted_fields(model, derive, grid, topo_fn, progress=None, cancelled=None):
+    """M flat fields of a faulted model on the grid. derive(values of the K indicators) -> the M body values.
+
+    Every block that a node belongs to (or nearly) gives min(body value, distance into the block in grid cells), and
+    the body takes the largest of them."""
+    nx, ny, nz = grid.nx, grid.ny, grid.nz
+    heights = grid.topo_heights(topo_fn)
+    margin = FAULT_MARGIN * max(grid.sx, grid.sy, grid.sz)
+    cell = min(grid.sx, grid.sy, grid.sz)
+    M = len(derive([0.0] * model.K))
+    G = [[-1.0] * grid.size for _ in range(M)]
+    for k in range(nz):
+        if cancelled and cancelled():
+            raise Cancelled()
+        z = grid.z0 + k * grid.sz
+        todo = {}                                           # group -> [(node, restored point, distance)]
+        for j in range(ny):
+            y = grid.y0 + j * grid.sy
+            for i in range(nx):
+                if heights is not None and z > heights[j * nx + i] + grid.sz:
+                    continue
+                node = i + nx * (j + ny * k)
+                for block, q, inside in model.faults.near((grid.x0 + i * grid.sx, y, z), margin):
+                    todo.setdefault(model.faults.group(block), []).append((node, q, inside))
+        best = {}
+        for group, rows in todo.items():
+            vals = model.values(group, [q for _, q, _ in rows])
+            for r, (node, _q, inside) in enumerate(rows):
+                body = derive([vals[c][r] for c in range(model.K)])
+                side = inside / cell + FAULT_EPS
+                cut = [min(v, side) for v in body]
+                old = best.get(node)
+                best[node] = cut if old is None else [max(a, b) for a, b in zip(old, cut, strict=True)]
+        for node, values in best.items():
+            for m in range(M):
+                G[m][node] = values[m]
+        if progress:
+            progress((k + 1) / nz)
+    return G
+
+
+def _stratigraphic_values(F):
+    """Body values of the n units from the K = n - 1 cumulative indicators (youngest first)."""
+    return [F[0]] + [min(F[k], -F[k - 1]) for k in range(1, len(F))] + [-F[-1]]
 
 
 def finalize(G, grid, topo_fn):
@@ -219,10 +354,12 @@ def make_topo_fn(topo, collars_z):
 
 
 def stratigraphic_fields(samples, order, bounds, topo_fn, ztop, resolution, smoothing,
-                         progress=None, cancelled=None, controls=None, rbf_mode="auto"):
+                         progress=None, cancelled=None, controls=None, rbf_mode="auto", structures=None,
+                         structure_weight=1.0, faults=None, warns=None):
     """Returns (grid, [G_0..G_n-1]) - implicit fields of the unit bodies, youngest first.
 
-    controls: interpretation items (see core/interpretation.py) used as extra control points."""
+    controls: interpretation items (see core/interpretation.py) used as extra control points. faults: stored faults,
+    youngest first (core/faults.py); warns receives the warnings of the tectonic blocks."""
     if len(order) < 2:
         raise ValueError("The chronology must contain at least two units.")
     order = _unique(order)
@@ -235,8 +372,15 @@ def stratigraphic_fields(samples, order, bounds, topo_fn, ztop, resolution, smoo
     if len(present) < 2:
         raise ValueError("The drillhole samples contain fewer than two units from the chronology.")
     extra = _controls_for_order(controls_with_step(controls, bounds), order)
+    if faults:
+        diag = math.sqrt((grid.nx * grid.sx) ** 2 + (grid.ny * grid.sy) ** 2 + (grid.nz * grid.sz) ** 2)
+        model = FaultedInterpolant(faultlib.FaultSet(faults), items, n - 1, lambda tag, k: 1.0 if tag <= k else -1.0,
+                                   grid.norm, diag, grid.scale, max_n, smoothing, _sub(progress, 0.0, 0.4), cancelled,
+                                   extra, rbf_mode, structures, structure_weight, warns)
+        return grid, faulted_fields(model, _stratigraphic_values, grid, topo_fn, _sub(progress, 0.4, 0.9), cancelled)
     F = compute_fields(items, n - 1, lambda tag, k: 1.0 if tag <= k else -1.0,
-                       grid, topo_fn, max_n, smoothing, progress, cancelled, extra, rbf_mode)
+                       grid, topo_fn, max_n, smoothing, progress, cancelled, extra, rbf_mode, structures,
+                       structure_weight)
     G = []
     for k in range(n):
         if k == 0:
@@ -274,14 +418,17 @@ def _controls_for_order(controls, order, step=None):
 
 
 def build_stratigraphic_model(samples, order, bounds, topo_fn, ztop, resolution="Medium", smoothing=1e-3,
-                              progress=None, cancelled=None, mesh_smooth=0, controls=None, rbf_mode="auto"):
+                              progress=None, cancelled=None, mesh_smooth=0, controls=None, rbf_mode="auto",
+                              structures=None, structure_weight=1.0, faults=None):
     """-> ([(unit, verts, tris)], warnings). controls: interpretation items used as extra control points."""
     if not isinstance(resolution, tuple) and resolution not in RESOLUTIONS:
         resolution = "Medium"
     order = _unique(order)
+    fault_warns = []
     grid, G = stratigraphic_fields(samples, order, bounds, topo_fn, ztop, resolution, smoothing,
-                                   _sub(progress, 0.0, 0.85), cancelled, controls, rbf_mode)
-    out, warns = [], []
+                                   _sub(progress, 0.0, 0.85), cancelled, controls, rbf_mode, structures,
+                                   structure_weight, faults, fault_warns)
+    out, warns = [], list(dict.fromkeys(fault_warns))
     for k, g in enumerate(G):
         if cancelled and cancelled():
             raise Cancelled()
@@ -299,7 +446,7 @@ def build_stratigraphic_model(samples, order, bounds, topo_fn, ztop, resolution=
 
 def build_indicator_bodies(items, thresholds_labels, bounds, topo_fn, ztop, resolution="Medium",
                            smoothing=1e-3, progress=None, cancelled=None, mesh_smooth=0, extra=None,
-                           rbf_mode="auto"):
+                           rbf_mode="auto", structures=None, structure_weight=1.0, faults=None):
     """General bodies: items [(p, tag)], thresholds_labels [(name, label_fn(tag)->±1)].
     Used for a single lithology as well as for grade shells. extra: [((x,y,z), [label per body])] control points."""
     if not isinstance(resolution, tuple) and resolution not in RESOLUTIONS:
@@ -307,9 +454,18 @@ def build_indicator_bodies(items, thresholds_labels, bounds, topo_fn, ztop, reso
     cells, max_n = limits(resolution)
     grid = Grid(bounds, cells, ztop)
     fns = [f for _, f in thresholds_labels]
-    F = compute_fields(items, len(fns), lambda tag, k: fns[k](tag), grid, topo_fn, max_n, smoothing,
-                       _sub(progress, 0.0, 0.85), cancelled, extra, rbf_mode)
-    out, warns = [], []
+    warns = []
+    if faults:
+        diag = math.sqrt((grid.nx * grid.sx) ** 2 + (grid.ny * grid.sy) ** 2 + (grid.nz * grid.sz) ** 2)
+        model = FaultedInterpolant(faultlib.FaultSet(faults), items, len(fns), lambda tag, k: fns[k](tag), grid.norm,
+                                   diag, grid.scale, max_n, smoothing, _sub(progress, 0.0, 0.4), cancelled, extra,
+                                   rbf_mode, structures, structure_weight, warns)
+        F = faulted_fields(model, list, grid, topo_fn, _sub(progress, 0.4, 0.85), cancelled)
+        warns = list(dict.fromkeys(warns))
+    else:
+        F = compute_fields(items, len(fns), lambda tag, k: fns[k](tag), grid, topo_fn, max_n, smoothing,
+                           _sub(progress, 0.0, 0.85), cancelled, extra, rbf_mode, structures, structure_weight)
+    out = []
     for (name, _), g in zip(thresholds_labels, F, strict=False):
         if cancelled and cancelled():
             raise Cancelled()
@@ -330,7 +486,7 @@ class StratigraphicClassifier:
     Used by the block model to assign lithology to block centres without building a grid first."""
 
     def __init__(self, samples, order, bounds, resolution="Medium", smoothing=1e-3, progress=None, cancelled=None,
-                 controls=None, rbf_mode="auto"):
+                 controls=None, rbf_mode="auto", structures=None, structure_weight=1.0, faults=None):
         self.order = _unique(order)
         if len(self.order) < 2:
             raise ValueError("The chronology must contain at least two units.")
@@ -343,16 +499,41 @@ class StratigraphicClassifier:
         self.cx, self.cy, self.cz = (xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2
         self.scale = max(xmax - xmin, ymax - ymin, zmax - zmin, 1e-9) * 1.2
         k = len(self.order) - 1
+        self.warns, self.blocks, self.faulted = [], [], None
+        if faults:
+            self.faulted = FaultedInterpolant(
+                faultlib.FaultSet(faults), items, k, lambda t, j: 1.0 if t <= j else -1.0, self._norm, self.scale,
+                self.scale, max_n, smoothing, _sub(progress, 0.0, 1.0), cancelled,
+                _controls_for_order(controls_with_step(controls, bounds), self.order), rbf_mode, structures,
+                structure_weight, self.warns)
+            return
         labelled = [(p, tuple(1.0 if t <= j else -1.0 for j in range(k))) for p, t in items]
         extra = _controls_for_order(controls_with_step(controls, bounds), self.order)
         thinned = thin_for_rbf(labelled, self.scale, max_n, rbf_mode, len(extra))
         thinned = merge_controls(thinned, extra, self.scale)
         pts = [self._norm(p) for p, _ in thinned]
         cols = [[labs[j] for _, labs in thinned] for j in range(k)]
-        self.system = make_rbf(pts, cols, smoothing, _sub(progress, 0.0, 1.0), cancelled, rbf_mode)
+        self.system = make_rbf(pts, cols, smoothing, _sub(progress, 0.0, 1.0), cancelled, rbf_mode,
+                               gradient_conditions(structures, self._norm), structure_weight)
 
     def _norm(self, p):
         return ((p[0] - self.cx) / self.scale, (p[1] - self.cy) / self.scale, (p[2] - self.cz) / self.scale)
+
+    def _faulted_values(self, points):
+        """K lists of values at points of a faulted model; appends the tectonic block of every point to self.blocks."""
+        fault_set = self.faulted.faults
+        vals = [[0.0] * len(points) for _ in range(self.faulted.K)]
+        groups = {}
+        for q, p in enumerate(points):
+            block, restored = fault_set.locate(p)
+            self.blocks.append(fault_set.label(block))
+            groups.setdefault(fault_set.group(block), []).append((q, restored))
+        for group, rows in groups.items():
+            part = self.faulted.values(group, [p for _, p in rows])
+            for r, (q, _) in enumerate(rows):
+                for c in range(self.faulted.K):
+                    vals[c][q] = part[c][r]
+        return vals
 
     def classify(self, points, progress=None, cancelled=None, chunk=5000):
         """Unit name for every point: the youngest unit k whose cumulative field F_k is positive,
@@ -360,11 +541,15 @@ class StratigraphicClassifier:
         out = []
         n = len(points)
         last = len(self.order) - 1
+        self.blocks = []
         for s in range(0, n, chunk):
             if cancelled and cancelled():
                 raise Cancelled()
-            part = [self._norm(p) for p in points[s:s + chunk]]
-            vals = self.system.evaluate_many(part)
+            part = points[s:s + chunk]
+            if self.faulted:
+                vals = self._faulted_values(part)
+            else:
+                vals = self.system.evaluate_many([self._norm(p) for p in part])
             for q in range(len(part)):
                 unit = last
                 for j in range(last):

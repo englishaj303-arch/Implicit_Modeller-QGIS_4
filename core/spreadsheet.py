@@ -7,12 +7,16 @@ size of the archive and of the XML, the number of rows and the repetition of emp
 LibreOffice often ends with a million empty rows)."""
 import csv
 import math
+import re
 import zipfile
 from xml.etree import ElementTree as ET  # nosec B405 - DOCTYPE / entities are refused before parsing, see read_ods
 
 MAX_ARCHIVE_BYTES = 120 * 1024 * 1024        # uncompressed size of content.xml
 MAX_ROWS = 1_000_000
 MAX_COLUMNS = 2048
+MAX_CELLS = 20_000_000                       # all stored cells of one sheet (bounds the memory of repeated rows)
+MAX_SPACES = 10_000                          # one run of spaces (text:s)
+_DECLARATION = re.compile(rb"<!(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 MAX_REPEAT_FILLED = 1000                     # a repeated row / cell with data is not expanded further than this
 NS = {"office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
       "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
@@ -27,6 +31,15 @@ def _q(prefix, name):
     return "{%s}%s" % (NS[prefix], name)
 
 
+def _count(element, prefix, name, limit):
+    """A repetition attribute as an int in 0..limit (1 when missing or damaged)."""
+    try:
+        value = int(element.get(_q(prefix, name)) or 1)
+    except ValueError:
+        return 1
+    return max(0, min(value, limit))
+
+
 def _cell_text(cell):
     """Text of a cell: the paragraphs joined by newlines, `text:s` spaces expanded."""
     paragraphs = []
@@ -34,7 +47,7 @@ def _cell_text(cell):
         parts = []
         for node in p.iter():
             if node.tag == _q("text", "s"):
-                parts.append(" " * int(node.get(_q("text", "c"), "1")))
+                parts.append(" " * _count(node, "text", "c", MAX_SPACES))
             elif node.tag == _q("text", "tab"):
                 parts.append("\t")
             if node.text and node.tag != _q("text", "s"):
@@ -82,8 +95,9 @@ def read_ods(path):
         raise SpreadsheetError("The file cannot be read: %s" % exc) from exc
     if len(data) > MAX_ARCHIVE_BYTES:
         raise SpreadsheetError("The spreadsheet is too large (over %d MB of XML)." % (MAX_ARCHIVE_BYTES // 1048576))
-    head = data[:4096].lower()
-    if b"<!doctype" in head or b"<!entity" in data[:65536].lower():
+    # the whole document is searched (a long comment could push a DOCTYPE past a fixed prefix); UTF-16 / 32 would
+    # hide it from a byte search, and LibreOffice and Excel write UTF-8
+    if b"\0" in data[:4096] or _DECLARATION.search(data):
         raise SpreadsheetError("The spreadsheet contains a DOCTYPE / entity declaration and is refused for safety.")
     try:
         root = ET.fromstring(data)  # nosec B314 - no DOCTYPE or entities (checked above)
@@ -101,14 +115,14 @@ def read_ods(path):
 
 
 def _read_table(table):
-    rows, empty_run = [], 0
+    rows, empty_run, stored = [], 0, 0
     for row in table.iter(_q("table", "table-row")):
-        repeat = int(row.get(_q("table", "number-rows-repeated"), "1") or 1)
+        repeat = _count(row, "table", "number-rows-repeated", MAX_ROWS)
         cells = []
         for cell in row:
             if cell.tag not in (_q("table", "table-cell"), _q("table", "covered-table-cell")):
                 continue
-            times = int(cell.get(_q("table", "number-columns-repeated"), "1") or 1)
+            times = _count(cell, "table", "number-columns-repeated", MAX_COLUMNS)
             value = _cell_value(cell) if cell.tag == _q("table", "table-cell") else None
             if value is None:
                 times = min(times, MAX_COLUMNS - len(cells)) if len(cells) < MAX_COLUMNS else 0
@@ -125,6 +139,9 @@ def _read_table(table):
         for _ in range(min(repeat, MAX_REPEAT_FILLED)):
             if len(rows) >= MAX_ROWS:
                 raise SpreadsheetError("The sheet has more than %d rows." % MAX_ROWS)
+            stored += len(cells)
+            if stored > MAX_CELLS:
+                raise SpreadsheetError("The sheet has more than %d cells." % MAX_CELLS)
             rows.append(list(cells))
     return rows
 

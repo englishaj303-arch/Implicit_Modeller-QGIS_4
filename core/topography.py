@@ -2,7 +2,27 @@
 import heapq
 import math
 
+from . import accel
 from .util import Cancelled
+
+
+def _build_tree(points, leaf=12):
+    """2-D k-d tree of (x, y, z): (xmin, xmax, ymin, ymax, None, points) or (..., left, right)."""
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    box = (min(xs), max(xs), min(ys), max(ys))
+    if len(points) <= leaf:
+        return box + (None, points)
+    axis = 0 if box[1] - box[0] >= box[3] - box[2] else 1
+    points.sort(key=lambda p: p[axis])
+    mid = len(points) // 2
+    return box + (_build_tree(points[:mid], leaf), _build_tree(points[mid:], leaf))
+
+
+def _gap(node, x, y):
+    """Squared distance from (x, y) to the box of a tree node."""
+    dx = node[0] - x if x < node[0] else (x - node[1] if x > node[1] else 0.0)
+    dy = node[2] - y if y < node[2] else (y - node[3] if y > node[3] else 0.0)
+    return dx * dx + dy * dy
 
 
 class Topography:
@@ -29,39 +49,50 @@ class Topography:
         dx, dy = w / (nx - 1), h / (ny - 1)
         if dx <= 0 or dy <= 0:
             raise ValueError("The topography extent is too small to create a grid.")
-        # spatial index
-        cs = math.sqrt(w * h / max(1, len(points))) * 2.0 or max(w, h) / 10.0
-        buckets = {}
-        for p in points:
-            buckets.setdefault((int((p[0] - xmin) // cs), int((p[1] - ymin) // cs)), []).append(p)
-        rmax = 1 + max(max(k[0] for k in buckets), max(k[1] for k in buckets))       # rings beyond this are empty
+        kdtree = accel.kdtree_or_none()
+        if kdtree is not None:
+            try:
+                zs = cls._grid_scipy(kdtree, points, (xmin, ymin, dx, dy, nx, ny), k, power, progress, cancelled)
+                return cls(xmin, ymin, dx, dy, nx, ny, zs)
+            except Cancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - fallback: pure Python
+                accel.note_fallback("topography", exc, "SciPy")
+        tree = _build_tree(list(points))
         zs = []
         for j in range(ny):
             if cancelled and cancelled():
                 raise Cancelled()
             y = ymin + j * dy
             for i in range(nx):
-                x = xmin + i * dx
-                zs.append(cls._idw(x, y, buckets, cs, xmin, ymin, k, power, points, rmax))
+                zs.append(cls._idw(xmin + i * dx, y, tree, k, power))
             if progress:
                 progress((j + 1) / ny)
         return cls(xmin, ymin, dx, dy, nx, ny, zs)
 
     @staticmethod
-    def _idw(x, y, buckets, cs, xmin, ymin, k, power, points, rmax=200):
-        total = len(points)
-        bi, bj = int((x - xmin) // cs), int((y - ymin) // cs)
-        cand = list(buckets.get((bi, bj), ()))
-        r = 0
-        while len(cand) < min(k, total) and r < rmax:
-            r += 1
-            for ii in range(bi - r, bi + r + 1):                 # only the new ring of buckets
-                edge = abs(ii - bi) == r
-                for jj in (range(bj - r, bj + r + 1) if edge else (bj - r, bj + r)):
-                    cand.extend(buckets.get((ii, jj), ()))
-        if len(cand) < min(k, total):          # not enough points found: search all of them
-            cand = points
-        d2 = heapq.nsmallest(k, [((p[0] - x) ** 2 + (p[1] - y) ** 2, p[2]) for p in cand])
+    def _idw(x, y, tree, k, power):
+        """IDW of the k nearest points (exact; equal distances are ordered by the elevation)."""
+        best = []                        # max-heap of the k smallest (d2, z), stored negated
+        stack = [(0.0, tree)]
+        while stack:
+            gap, node = stack.pop()
+            if len(best) == k and gap > -best[0][0]:
+                continue                 # the whole box is farther than the k-th point found
+            if node[4] is None:
+                for p in node[5]:
+                    item = (-((p[0] - x) ** 2 + (p[1] - y) ** 2), -p[2])
+                    if len(best) < k:
+                        heapq.heappush(best, item)
+                    elif item > best[0]:
+                        heapq.heapreplace(best, item)
+                continue
+            near, far = ((_gap(child, x, y), child) for child in (node[4], node[5]))
+            if near[0] > far[0]:
+                near, far = far, near
+            stack.append(far)
+            stack.append(near)           # searched first
+        d2 = sorted((-d, -z) for d, z in best)
         if d2[0][0] < 1e-12:
             return d2[0][1]
         sw = swz = 0.0
@@ -71,7 +102,45 @@ class Topography:
             swz += wgt * z
         return swz / sw
 
-    # ---------- dotazy ---------------------------------------------------
+    @staticmethod
+    def _grid_scipy(kdtree, points, grid, k, power, progress, cancelled):
+        """The same values as _idw, row by row with a k-d tree (NumPy is present whenever SciPy is used)."""
+        np = accel.np_or_none()
+        xmin, ymin, dx, dy, nx, ny = grid
+        P = np.asarray(points, dtype=float)
+        tree = kdtree(P[:, :2])
+        n = len(P)
+        k = min(k, n)
+        m = min(n, k + 8)                       # spare neighbours, so that equal distances are ordered as in _idw
+        xs = xmin + np.arange(nx) * dx
+        zs = []
+        for j in range(ny):
+            if cancelled and cancelled():
+                raise Cancelled()
+            y = ymin + j * dy
+            idx = tree.query(np.column_stack((xs, np.full(nx, y))), k=m)[1].reshape(nx, m)
+            d2 = (P[idx, 0] - xs[:, None]) ** 2 + (P[idx, 1] - y) ** 2
+            pz = P[idx, 2]
+            order = np.lexsort((pz, d2), axis=-1)
+            d2, pz = np.take_along_axis(d2, order, 1), np.take_along_axis(pz, order, 1)
+            if m < n:                           # more ties than spare neighbours: order all points (regular data)
+                for i in np.nonzero(d2[:, k - 1] >= d2[:, -1] * (1.0 - 1e-12))[0]:
+                    every = (P[:, 0] - xs[i]) ** 2 + (P[:, 1] - y) ** 2
+                    first = np.lexsort((P[:, 2], every))[:k]
+                    d2[i, :k], pz[i, :k] = every[first], P[first, 2]
+            d2, pz = d2[:, :k], pz[:, :k]
+            exact = d2[:, 0] < 1e-12
+            wgt = 1.0 / np.where(d2 < 1e-12, 1.0, d2) ** (power / 2.0)
+            sw, swz = np.zeros(nx), np.zeros(nx)
+            for c in range(k):                  # the same order of additions as in pure Python
+                sw += wgt[:, c]
+                swz += wgt[:, c] * pz[:, c]
+            zs.extend(np.where(exact, pz[:, 0], swz / sw).tolist())
+            if progress:
+                progress((j + 1) / ny)
+        return zs
+
+    # ---------- queries ---------------------------------------------------
     def height_at(self, x, y):
         fx = (x - self.xmin) / self.dx
         fy = (y - self.ymin) / self.dy

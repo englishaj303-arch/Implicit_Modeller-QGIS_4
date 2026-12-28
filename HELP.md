@@ -1,6 +1,6 @@
 # Implicit Modeller - User Guide
 
-Plugin for QGIS 4 - version 0.8.7 - from importing data to working with every card
+Plugin for QGIS 4 - version 0.9.4 - from importing data to working with every card
 
 ## 1. What the plugin does and what you need
 
@@ -8,8 +8,8 @@ Implicit Modeller builds a **3D geological model** (unit bodies, lithologies, gr
 estimation** and **2D sections** from drillhole data and topography. It works in its own window on top of QGIS
 (similar to a 3D map).
 
-* Requires **QGIS 4** (Qt6). No other libraries are mandatory. **NumPy** (shipped with QGIS) is used automatically to
-  speed things up; without it everything runs in pure Python (slower).
+* Requires **QGIS 4** (Qt6). No other libraries are mandatory. **NumPy**, **SciPy** and **Shapely** (shipped with most QGIS
+  installations) are used when present; without them the plugin runs its own pure Python code (slower). See 4.9.
 * **Installation:** *Plugins > Manage and Install Plugins > Install from ZIP*, or copy the `implicit_modeller` folder
   into `python/plugins/` of your QGIS profile, then enable the plugin (it is flagged experimental). The window opens
   from the toolbar icon or from the *Plugins* menu.
@@ -24,14 +24,23 @@ estimation** and **2D sections** from drillhole data and topography. It works in
 
 ## 2. The window
 
-**Left** is the panel with cards (an accordion, one card is open at a time): *Data, Topography, Drillholes,
-Wireframing, Geological Models, Block Models, Charts, Settings*.
+**Top:** the tool row over the whole window: save / load settings, clear 3D, the standard views, Front, Fit, Section
+Color, Section Depth, model background theme and colour; below it Depth, Clip planes, Saved views, Export Image and
+**Layers**. On a narrow window the rows wrap.
+
+**Left** is a narrow column of cards: *Data, Topography, Drillholes, Wireframing, Geological Models, Block Models,
+Charts, Validation, Settings*. The settings of the open card are in a panel that slides out beside the column; it is as wide as
+its content needs and can be resized by dragging its edge. Click the open card again (or press Esc) to close the panel
+and give the room to the views.
+
+Tick **Layers** to see the lists of the 3D layers and of the sections under the views (show / hide, right-click menus,
+export of a section).
 
 **Right** are the tabs:
 
 | Tab | Content |
 |---|---|
-| **3D View** | the 3D scene: topography, holes, bodies, blocks, sections. Above it: Depth, Clip planes, Saved views, Export Image |
+| **3D View** | the 3D scene: topography, holes, bodies, blocks, sections |
 | **2D View** | the chosen section: topography, holes, blocks, bodies, tie-lines, interpretation |
 | **Charts** | histogram, scatter, box plot, cumulative curve, grade-tonnage, variogram |
 | **Tables** | result tables (statistics, composites, mesh quality report, resource summary, block table) |
@@ -179,7 +188,99 @@ Also in the card:
 * **Interpretation Points** - switches the use of the interpretation drawn in 2D sections on or off as control points of
   the model (see 6.4); **Clear Interpretation** deletes it.
 
-Limitation: faults are not modelled.
+#### Contact types: erosion surfaces, veins, intrusions
+
+In **Geological Models** select a unit in the chronology and set its **Contact type**. The list under it shows which
+units are not conformable.
+
+| Contact type | Meaning |
+|---|---|
+| Conformable | The unit lies on the next one without a break (default) |
+| Erosional | The **base** of the unit is an erosion surface that cuts everything older. The layers below are interpolated from their own data and cut by it |
+| Vein (hanging wall + footwall) | A tabular body. Its two walls are surfaces through the upper and lower contacts in the drillholes |
+| Intrusion | An irregular body that cuts the layers |
+
+Veins and intrusions cut the layers and the veins / intrusions listed **below** them. An erosion surface listed
+**above** them truncates them; otherwise their position in the chronology does not matter.
+
+**Veins** need intercepts in at least 3 holes that are not on one line. A hole that passes through the vein plane
+without the vein pinches it out. **Vein extension** is how far the vein reaches beyond its outermost intercepts
+(0 = three quarters of the typical hole spacing). Between the intercepts, inside their outline, the vein is continuous. If a hole cuts a vein more than once, the thickest intercept is
+used. The vein mesh is made directly from the two walls, so thin veins are kept at every resolution.
+
+Build Model, Model Lithology (for a vein or intrusion unit) and Assign Geology use the contact types. They are saved
+in the QGIS project and in the configuration file.
+
+Limits:
+
+* A vein must be roughly planar (each wall is a height surface over one mean plane). Branching and folded veins are not
+  represented; give separate veins separate unit names.
+* The layer bodies are cut by a vein on the model grid: a vein much thinner than a grid cell overlaps them slightly, so
+  their volumes are a little too large. Block lithology is not affected by the grid.
+* A block takes one unit from its centre; use smaller blocks (or sub-blocks) for thin veins.
+* Interpretation points apply to the layers only, not to veins or intrusions.
+
+#### Faults and tectonic blocks
+
+In **Geological Models > Faults and Tectonic Blocks** define the faults, **youngest first** (use **Up** / **Down**).
+
+| Add from | What is needed |
+|---|---|
+| Trace layer | a line layer; every line (or selected line) is one fault. Set its **Dip** and approximate **Dip direction**. 2D lines take the elevation from the topography (without it: the highest collar) |
+| Surface file | DXF 3DFACE / mesh, OBJ, STL or PLY with triangles (at most 4,000 per fault) |
+| 3D wireframe | a wireframe already imported in the 3D scene |
+
+A new fault starts with an **unknown offset**. Select it in the list and either keep it so, or clear *Offset unknown*
+and enter:
+
+* **Throw** - vertical offset of the hanging wall in the mean dip direction: positive = down (normal fault), negative =
+  reverse.
+* **Strike slip** - horizontal offset along the strike: positive = right lateral.
+
+With a **known offset** the hanging-wall data are moved back and one field is interpolated from all data, so units
+continue across the fault with the given offset. With an **unknown offset** each side is interpolated only from its own
+data; a side without data is filled from the other blocks (with a warning).
+
+Tick **Use faults in the model** and run **Build Model**, **Model Lithology** or **Assign Geology** (RBF). Assign
+Geology also writes the block attribute *fault_block* (HW = hanging wall, FW = footwall of each fault), which can be
+shown with *Color By* and used to group the Resource Summary. Faults appear in the 3D view and as lines in the 2D
+sections. They are saved in the QGIS project (save the project afterwards).
+
+Limits:
+
+* A fault cuts the whole model: beyond its edges it is extended. Faults that end inside the model are not represented.
+* Offsets are rigid translations; rotation, drag and a throw that varies along the fault are not modelled.
+* An older fault surface is taken as it was before the younger faults moved (as observed in their footwalls).
+* A surface must not fold back over its mean plane, and a fault flatter than 10 degrees cannot have a throw.
+* Faults do not affect grade shells or the grade estimation: the estimation still searches across faults. At most 8.
+
+#### Structural data (bedding orientation)
+
+In **Geological Models > Structural Data** measured bedding planes make the surfaces follow the dip.
+
+| Source | Layer | Fields |
+|---|---|---|
+| Oriented core | table | HoleID, depth (along the hole), azimuth, dip; run **Get Data** first |
+| Outcrops | point layer or table | X, Y, Z (or the geometry), azimuth, dip |
+
+*Angles* says what the azimuth is: the **dip direction**, or the **strike** by the right-hand rule (dip direction =
+strike + 90). The dip is 0 to 90 degrees. *Declination* is added to every azimuth (magnetic declination and grid
+convergence; azimuths are not corrected when outcrop coordinates are reprojected). Tick *Elevation from the
+topography* when the outcrops have no elevation. Alpha / beta core angles are not read - convert them first.
+
+Press **Show Measurements in 3D** and check that the discs dip the way you expect. Then tick *Use structural data in
+the model* and build the model. It applies to **Build Model**, **Model Lithology** and **Assign Geology** (RBF), not to
+grade shells. *Dip influence* (Soft / Normal / Strict) sets how closely the measurements are honoured compared with
+the drillhole data.
+
+Limits:
+
+* All measurements are treated as bedding of one conformable sequence. Do not mix in faults, joints or cleavage
+  (filter the layer in QGIS).
+* With structural data the RBF uses a cubic kernel instead of the linear one, so the shape changes also away from the
+  measurements and extrapolation far from the data is less reliable.
+* A measurement guides the surfaces around it; it does not replace drillhole data. At most 600 are used per model and
+  those far from the drillholes are ignored.
 
 ### 4.6 Block Models
 
@@ -214,6 +315,54 @@ The card has five sections - go through them top to bottom:
 **Summary & Export.** **Resource Summary** (tonnage, volume, mean grade, metal by group and cut-offs), **Compare
 Grades** (several attributes or methods side by side), **View Block Table**, **Export CSV**.
 
+#### Rotated grid
+
+*Rotation (strike)* and *Dip of the grid* turn the grid along a body. The strike follows the right-hand rule and is the
+direction of the block Y axis; the X axis points down the dip (towards strike + 90); Z is normal to both. With 0 and 0
+the grid is east - north - up as before. **Rotation from 3D Object** takes both angles from the best-fit plane of a
+body or surface. Press **Fit Extent** again afterwards: the grid is then fitted to the data along its own axes. The
+origin is the centre of the first block in world coordinates. The block CSV of a rotated grid has the columns AZIMUTH
+and DIP.
+
+#### Sub-blocking (octree)
+
+Choose **Sub-blocking** (2, 4 or 8 sub-blocks per axis) before **Assign Geology**. Blocks crossed by a unit, domain or
+fault-block boundary, by the topography (if the grid was clipped by it) or later by a clip surface are split; equal
+sub-blocks are joined again. The sub-blocks are shown in 3D and in sections, written one per row to the CSV, and the
+Resource Summary and grade-tonnage curve sum volumes and tonnes over them.
+
+* Grades are estimated at the parent block centres and inherited by its sub-blocks. With *Restrict estimation by
+  domain* every unit present in a block gets its own grade from its own samples. Estimate again after the geometry
+  changes.
+* A feature thinner than about half a parent block can be missed. The limit is 1.5 million sub-blocks.
+* Classification, the block table, histograms and statistics work on the parent blocks.
+* To remove the sub-blocks create the grid again.
+
+#### Resource classification (Measured / Indicated / Inferred)
+
+In **Summary & Export** tick **Classify resources**, choose the *Grade Attribute* (estimated in this model) and press
+**Resource Summary**. A block gets the highest class whose criteria it meets:
+
+| Criterion | Meaning |
+|---|---|
+| Distance | radius around the block centre in which holes and samples are counted (with an anisotropic search: major-axis units) |
+| Holes | least number of different drillholes within the distance |
+| Samples | least number of samples (intervals or composites) within the distance |
+| KV / sill | largest kriging variance divided by nugget + sill (only for Ordinary Kriging) |
+
+Use distance / holes / samples, the kriging variance, or both (then both must be met). The samples, the search
+ellipsoid and *Restrict estimation by domain* are those of the last estimate of that attribute. Blocks without a grade
+or outside the Inferred limits are *Unclassified*.
+
+The report has the rows Measured, Indicated, Measured + Indicated, Inferred and Unclassified for every group and
+cut-off; Inferred is never added to the other classes. The classes are stored as `<grade>_class` (choose it in *Color
+By*; it is part of the block CSV). A new estimate or a new geology assignment removes them - run the summary again.
+**Export Report (CSV)** saves the last summary with the limits used.
+
+The default limits are only starting values: set them from your drill spacing and variogram. The classification is a
+geometric aid and not a statement of compliance with JORC, NI 43-101 or another code; a competent person has to judge
+geological and grade continuity, data quality and density.
+
 ### 4.7 Charts
 
 * **Basic Stats - Show Stats** (the result is in the Tables tab), **Histogram**, **Scatter Plot** with a trend line. The
@@ -223,10 +372,48 @@ Grades** (several attributes or methods side by side), **View Block Table**, **E
 * **Variogram** - the experimental variogram of the loaded assays with the model from the estimation; you set the lag
   and the number of lags.
 
-### 4.8 Settings
+### 4.8 Validation (cross-validation and model check)
+
+**Geological Model** rebuilds the implicit model without the held-out drillholes and compares their logged intervals
+with the units predicted along them. It uses the settings of *Geological Models* (chronology, contact types, faults,
+structural data, resolution, smoothing).
+
+**Grade Estimate** estimates the held-out samples with the settings of *Block Models* (assay fields, method, search,
+composites, top cut, domain restriction by the logged unit of the sample). Run Get Data first.
+
+| Scheme | Left out |
+|---|---|
+| Leave one drillhole out | each hole in turn (the honest test, one model per hole) |
+| K-fold (drillholes) | the holes in k groups; the grouping is the same every time |
+| Leave one sample out | each assay sample (grades only; optimistic where samples of a hole resemble each other) |
+| Fit to all data | nothing: how well the model reproduces its own data |
+
+The geology report has a **Summary** (per unit the logged and predicted length, the share of the logged length found,
+the precision, the contacts found and their mean depth error), the **Intervals**, the **Contacts** and the
+**Confusion** lengths. **Show Mismatches in 3D** draws red segments where the prediction differs from the log.
+
+The grade report gives for every element the bias, mean absolute error, root mean square error, correlation and the
+slope of measured on predicted values (1 is ideal); for kriging also the mean and variance of the errors divided by
+the kriging standard deviation (ideally 0 and 1). **Plot Measured vs Predicted** shows the first element.
+
+Both reports are shown in the Tables tab and saved with **Export**. Keep in mind: interpretation points are not held
+out (they may repeat what a held-out hole shows), grade estimates ignore faults like the block estimate does, and a
+good score does not prove the model right away from the drillholes.
+
+### 4.9 Settings
 
 Interface language, theme and background colour, and other preferences. The whole configuration can be **saved to and
 loaded from JSON** with the buttons in the top toolbar. The **Open Help** button opens this guide.
+
+**Optional acceleration libraries** lists each library with its version and state. Untick a library to switch off only
+that one, or tick *Switch off all libraries*; **Refresh** looks for them again.
+
+* **NumPy** - faster geometry, the Z-buffer image.
+* SciPy is unticked and greyed while NumPy is off.
+* **SciPy** (needs NumPy) - faster topography surface; the result is the same.
+* **Shapely** - body polygons in the section layers that cross or touch themselves are repaired (one may become two
+  features). Without it they are exported unchanged.
+* **pandas, Matplotlib** - only listed; the plugin does not use them yet.
 
 ## 5. Working in 3D
 
@@ -326,10 +513,22 @@ the crossings.
 | A change of the detection limits had no effect | Press **Get Data** again |
 | A calculation is slow | Coarser *Resolution*, larger blocks, fewer samples; calculations run in the background and can be cancelled |
 
+### Messages and long calculations
+
+An action that fails (missing data, wrong input, unreadable file) opens a message window in addition to the message
+bar. Switch it off with **Settings > Messages > Show errors in a window**. Warnings that do not stop an action stay in
+the message bar and the log.
+
+A calculation that runs longer than about 1.5 seconds opens a window with the progress, the elapsed time, the
+estimated time to finish and **Cancel**. Closing the window only hides it; the calculation continues and can still be
+cancelled with the button at the bottom of the plugin. Work done outside background tasks (reading layers, drawing,
+2D sections) has no progress window.
+
 ## 9. Limitations
 
-* Coordinates are not transformed - use one common CRS.
-* Faults and unconformity rules are not modelled; the model follows the unit order of the chronology.
+* Inputs are reprojected to the project CRS only when *Reproject inputs to the project CRS* is on (Data card).
+* The model follows the unit order of the chronology and the contact types set there. For the limits of faults
+  see *Faults and tectonic blocks*.
 * The block model is axis aligned, without rotation, at most 2,000,000 blocks; kriging is point kriging at block
   centres.
 * Self-intersections of a mesh are not detected; holes are closed with a flat patch.

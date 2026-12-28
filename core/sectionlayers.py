@@ -5,6 +5,8 @@ exaggeration: X = ox + u, Y = oy + (z - z_bottom) * vexag. Plan layers (the trac
 coordinates."""
 import math
 
+from . import accel
+
 
 def _hexcolor(rgb):
     return "#%02x%02x%02x" % tuple(max(0, min(255, int(c))) for c in rgb)
@@ -63,6 +65,29 @@ def group_rings(loops):
     return out
 
 
+def _repair(exterior, holes):
+    """[(exterior, holes)] of one body polygon; an invalid one (touching or self-crossing outline) is repaired with
+    Shapely. Without Shapely, or when the repair fails, the polygon is kept as it is."""
+    shapely = accel.shapely_or_none()
+    if shapely is None:
+        return [(exterior, holes)]
+    try:
+        polygon = shapely.Polygon(exterior, holes)
+        if polygon.is_valid:
+            return [(exterior, holes)]
+        parts, stack = [], [shapely.make_valid(polygon)]
+        while stack:
+            geom = stack.pop(0)
+            if geom.geom_type == "Polygon" and geom.area > 0:
+                parts.append((list(geom.exterior.coords), [list(r.coords) for r in geom.interiors]))
+            else:
+                stack.extend(getattr(geom, "geoms", ()))          # lines and points of the repair are dropped
+        return parts or [(exterior, holes)]
+    except Exception as exc:  # noqa: BLE001 - fallback: the polygon as it is
+        accel.note_fallback("section layers", exc, "Shapely")
+        return [(exterior, holes)]
+
+
 def profile_layers(section, profile, bodies, ties, bends, vexag=1.0, origin=(0.0, 0.0), blocks=()):
     """Features of the unfolded section for a GIS (all geometry as WKT).
 
@@ -81,11 +106,17 @@ def profile_layers(section, profile, bodies, ties, bends, vexag=1.0, origin=(0.0
     top = [xy(u, zt) for u, _x, _y, zt in section.samples]
     frame = top + [xy(section.samples[-1][0], zb), xy(0.0, zb)]
     polygons.append((wkt_polygon(frame), {"name": section.name, "kind": "section", "color": _hexcolor(section.color)}))
-    for u0, z0, u1, z1, rgb in blocks:
-        polygons.append((wkt_polygon([xy(u0, z0), xy(u1, z0), xy(u1, z1), xy(u0, z1)]),
-                         {"name": "block", "kind": "block", "color": _hexcolor(rgb)}))
+    for block in blocks:
+        if len(block) == 2:                              # outline [(u, z)] of a block of a rotated grid
+            outline, rgb = block
+        else:
+            u0, z0, u1, z1, rgb = block
+            outline = [(u0, z0), (u1, z0), (u1, z1), (u0, z1)]
+        if len(outline) >= 3:
+            polygons.append((wkt_polygon([xy(*p) for p in outline]),
+                             {"name": "block", "kind": "block", "color": _hexcolor(rgb)}))
     for name, rgb, fills, _lines in bodies:
-        for exterior, holes in group_rings(fills):
+        for exterior, holes in (part for ring in group_rings(fills) for part in _repair(*ring)):
             polygons.append((wkt_polygon([xy(*p) for p in exterior], [[xy(*p) for p in h] for h in holes]),
                              {"name": name, "kind": "body", "color": _hexcolor(rgb)}))
     lines.append((wkt_linestring(top), {"name": "topography", "kind": "topography", "color": "#000000"}))
