@@ -140,12 +140,12 @@ class DataPanelMixin:
         c["topo"].add_button("Table", self._data_view_topo_table, "Show the attribute table")
         c["topo"].add_button("Reload", self.on_generate_topo, "Generate the topography again from the layer")
         c["topo"].add_button("Replace...", lambda: self.on_load_file(self.topo_layer, "topo"))
-        for key, combo in self._data_role_combos().items():
-            if key == "topo":
-                continue
-            c[key].add_button("Table", lambda cb=combo: self.on_view_table(cb), "Show the attribute table")
+        # the layer combos are built by later pages: they are looked up when a button is pressed, not now
+        for key, attr in (("collar", "collar_layer"), ("survey", "survey_layer"), ("geology", "geo_layer"),
+                          ("assay", "assay_layer")):
+            c[key].add_button("Table", lambda a=attr: self.on_view_table(getattr(self, a)), "Show the attribute table")
             c[key].add_button("Reload", self.on_get_data, "Read all drillhole tables again (Get Data)")
-            c[key].add_button("Replace...", lambda cb=combo: self.on_load_file(cb, "table"))
+            c[key].add_button("Replace...", lambda a=attr: self.on_load_file(getattr(self, a), "table"))
         c["mesh"].add_button("Import...", self._data_import_mesh, "Choose a wireframe file and import it")
         c["block"].add_button("Table", self.on_bm_view_table, "Show the block table")
         self.btn_formats = QToolButton()
@@ -340,7 +340,7 @@ class DataPanelMixin:
             return
         g = m.grid
         info = tr_msg("%d x %d x %d = %s blocks, %s active" % (g.nx, g.ny, g.nz, format(g.total_blocks, ","),
-                                                              format(m.active_count(), ",")))
+                                                               format(m.active_count(), ",")))
         grades = [k for k in m.numeric_attributes() if k not in RESERVED and not k.endswith(("_n", "_kv", "_fraction"))]
         if grades:
             info += "\n" + tr_msg("Grade attributes: %s" % ", ".join(grades[:8]))
@@ -400,7 +400,11 @@ class DataPanelMixin:
     @guard
     def on_check_inputs(self):
         problems = []
-        for role in ("Collar", "Survey", "Geology", "Assay", "Topography"):
+        roles = ("Collar", "Survey", "Geology", "Assay", "Topography")
+        if all(self._role_combo(role).layer() is None for role in roles):
+            raise UserError("No input data were imported: load data first (the Data card), or use the layers of the "
+                            "project.")
+        for role in roles:
             if self._role_combo(role).layer() is not None:
                 problems += self._mapping_issues(role)
         if problems:
@@ -431,7 +435,8 @@ class DataPanelMixin:
             if layer is None:
                 continue
             if not self._role_combo(role).select_layer(layer):
-                self.msg("%s cannot be used as %s (wrong layer type)." % (os.path.basename(path), tr(role)), "Warning")
+                self.msg("%s cannot be used as %s (wrong layer type)." % (os.path.basename(path), tr(role)), "Warning",
+                         dialog=True)
                 if not was_open:                         # do not leave a layer in the project that nothing uses
                     QgsProject.instance().removeMapLayer(layer.id())
                 continue

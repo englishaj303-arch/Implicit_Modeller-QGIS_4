@@ -3,18 +3,19 @@ bodies and grade shells in the 2D view, tie-lines where sections cross, and the 
 as layers to the QGIS map."""
 import os
 
-from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer
+from qgis.core import QgsFeature, QgsGeometry, QgsMessageLog, QgsProject, QgsVectorLayer
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
                                  QLabel, QListWidget, QListWidgetItem, QWidget)
 
+from ..core import accel, sectionlayers
 from ..core import section as sectionlib
-from ..core import sectionlayers
 from ..core.i18n import tr, tr_msg
 from .combo_i18n import fill_combo
-from .common import UserError, file_errors, guard, make_spin
+from .flow_layout import FlowLayout
+from .common import LOG_TAG, UserError, file_errors, guard, lvl, make_spin
 
-BODY_GROUPS = ("model", "lithology", "gradeshell", "wireframe")
+BODY_GROUPS = ("model", "lithology", "gradeshell", "wireframe", "fault")
 HOLE_ORDERS = (("Order of ticking", "selection"), ("Nearest chain", "nearest"), ("Along the main direction", "axis"))
 MAX_BODY_CACHE = 64
 
@@ -137,7 +138,7 @@ class SectionToolsMixin:
 
     # ------------------------------------------------------------ cuts of bodies and tie-lines for the 2D view
     def _section_toolbar(self):
-        row = QHBoxLayout()
+        row = FlowLayout()
         self.chk_bodies = self._reg("section.bodies", QCheckBox("Bodies / shells"))
         self.chk_bends = self._reg("section.bends", QCheckBox("Bends"))
         self.chk_ties = self._reg("section.ties", QCheckBox("Tie-lines"))
@@ -151,7 +152,6 @@ class SectionToolsMixin:
             chk.setToolTip(tip)
             chk.toggled.connect(lambda _=False: self._refresh_2d())
             row.addWidget(chk)
-        row.addStretch(1)
         row.addWidget(self._btn("SVG...", lambda: self.on_export_section_vector("svg"),
                                 "Saves the section as an SVG drawing (vector)"))
         row.addWidget(self._btn("PDF...", lambda: self.on_export_section_vector("pdf"),
@@ -168,7 +168,7 @@ class SectionToolsMixin:
         for o in self.viewer.objects:
             if not (o.visible and o.tris and o.group in BODY_GROUPS):
                 continue
-            key = (tuple(sec.trace), id(o), len(o.verts), len(o.tris))
+            key = (tuple(sec.trace), o.uid, len(o.verts), len(o.tris))
             if key not in self._body_cache:
                 if len(self._body_cache) >= MAX_BODY_CACHE:
                     self._body_cache.clear()
@@ -248,6 +248,8 @@ class SectionToolsMixin:
             plan = sectionlayers.plan_layers(sec, [(x, y, lab) for _u, lab, (x, y) in ties])
         except ValueError as exc:
             raise UserError(str(exc)) from exc
+        for note in accel.pop_notes():
+            QgsMessageLog.logMessage(note, LOG_TAG, lvl("Warning"))
         n = self._add_section_layers(sec, layers, plan)
         self.msg("Section '%s' added to the QGIS map: %d layers in the group '%s' (placed at X %.1f, Y %.1f). The layers "
                  "are temporary - right-click a layer > Make Permanent to save them." % (

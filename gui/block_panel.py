@@ -4,12 +4,13 @@ import math
 
 from qgis.core import QgsMessageLog
 from qgis.PyQt.QtCore import Qt, QTimer
-from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                                 QListWidget, QListWidgetItem, QSlider, QSpinBox, QTableWidgetItem, QWidget)
+from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
+                                 QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QSlider, QSpinBox,
+                                 QTableWidgetItem, QWidget)
 
 from ..core import accel
 from ..core import block_model as bm
-from ..core import estimation, meshquery, modelling
+from ..core import classification, contacts, estimation, meshquery, modelling, subblocks, veins
 from ..core.drillholes import DrillholeData
 from ..core.anisotropy import Ellipsoid
 from ..core.compositing import composite_intervals
@@ -28,8 +29,11 @@ GEO_RBF = "Geological Model (RBF)"
 METHODS = ("IDW", "Nearest Neighbour", "Ordinary Kriging")
 METHOD_SUFFIX = {"IDW": "", "Nearest Neighbour": "_nn", "Ordinary Kriging": "_ok"}
 CLIP_MODES = ("Keep inside mesh", "Remove inside mesh", "Keep below surface", "Keep above surface")
+SUBBLOCK_LEVELS = ("Off", "2 x 2 x 2", "4 x 4 x 4", "8 x 8 x 8")
+CLIP_LABEL = "_clip"
+CATEGORY_ATTRS = {"Lithology": "lithology", "Domain": "domain", "Fault block": "fault_block"}
 MESH_GROUPS = ("wireframe", "gradeshell", "lithology", "model")
-RESERVED = {"active", "lithology", "domain", "domain_fraction", "volume_fraction", "density", "tonnage"}
+RESERVED = {"active", "fault_block", "lithology", "domain", "domain_fraction", "volume_fraction", "density", "tonnage"}
 GRAY = (170, 170, 170)
 AUTO_POINTS_LIMIT = 15000
 MAX_DISPLAY_BLOCKS = 300000        # above this nothing is drawn (memory / speed guard)
@@ -46,7 +50,8 @@ class BlockModelMixin:
         self.block_model = None
         self._bm_ext = None             # (x0, y0, z0, Lx, Ly, Lz): fixed extent set by Fit Extent
         self._bm_lock = False
-        self._bm_cache = None           # (visible, colors) of the last displayed model, used by the 2D view
+        self._bm_report = None          # (headers, rows, notes) of the last resource report
+        self._bm_cache = None           # (visible, colors, sub-block colour) of the last display, for the 2D view
         self._bm_timer = QTimer(self)
         self._bm_timer.setSingleShot(True)
         self._bm_timer.setInterval(150)
@@ -66,12 +71,14 @@ class BlockModelMixin:
         row = QHBoxLayout()
         for i, w in enumerate(widgets):
             self._reg("%s.%s" % (key, AXES[i]), w)
+            w.setMinimumWidth(48)               # three in a row must fit the narrow left panel
             row.addWidget(w)
         return row
 
     def _bm_page_grid(self):
         w = QWidget()
         f = QFormLayout(w)
+        f.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.bm_src = self._reg("bm.extent", QComboBox())
         fill_combo(self.bm_src, ["Drillholes", "Topography", "Geological Model", "Custom"])
         f.addRow("Extent Source", self.bm_src)
@@ -85,6 +92,17 @@ class BlockModelMixin:
         f.addRow("Origin (X, Y, Z)", self._bm_triple("bm.o", self.bm_o))
         f.addRow("Block Size (dX, dY, dZ)", self._bm_triple("bm.d", self.bm_d))
         f.addRow("Block Count (nX, nY, nZ)", self._bm_triple("bm.n", self.bm_n))
+        self.bm_rot_az = self._reg("bm.rotaz", make_spin(0.0, 360.0, 0.0, 2, 5.0))
+        self.bm_rot_az.setToolTip("Strike of the rotated grid (right-hand rule), degrees from north: the direction of "
+                                  "the block Y axis. 0 and dip 0 = no rotation")
+        self.bm_rot_dip = self._reg("bm.rotdip", make_spin(0.0, 90.0, 0.0, 2, 5.0))
+        self.bm_rot_dip.setToolTip("Dip of the grid towards strike + 90: the direction of the block X axis")
+        f.addRow("Rotation (strike)", self.bm_rot_az)
+        f.addRow("Dip of the grid", self.bm_rot_dip)
+        for spin in (self.bm_rot_az, self.bm_rot_dip):
+            spin.valueChanged.connect(lambda _=0: self._bm_rotation_changed())
+        f.addRow(self._btn("Rotation from 3D Object...", self.on_bm_rotation_from_object,
+                           "Strike and dip of the best-fit plane of a body or surface in the 3D scene"))
         self.bm_o[0].setToolTip("Coordinates of the CENTRE of block (0, 0, 0)")
         for ax in range(3):
             self.bm_d[ax].valueChanged.connect(lambda _=0, a=ax: self._bm_size_changed(a))
@@ -116,6 +134,11 @@ class BlockModelMixin:
         f.addRow(QLabel("Geological domain"))
         f.addRow("Source", self.bm_geo_src)
         f.addRow("Sub-sampling", self.bm_sub)
+        self.bm_sublevel = self._reg("bm.sublevel", QComboBox())
+        fill_combo(self.bm_sublevel, list(SUBBLOCK_LEVELS))
+        self.bm_sublevel.setToolTip("Splits blocks along unit boundaries, the topography and clip surfaces (octree). "
+                                    "Replaces the sub-sampling. To remove sub-blocks, create the grid again.")
+        f.addRow("Sub-blocking", self.bm_sublevel)
         f.addRow(self.bm_autorepair)
         f.addRow(self._btn("Assign Geology", self.on_bm_assign_geology,
                            "Lithology from the RBF model, or the domain of a closed mesh (wireframe, shell)"))
@@ -273,7 +296,7 @@ class BlockModelMixin:
         w = QWidget()
         f = QFormLayout(w)
         self.bm_sum_group = self._reg("bm.sumgroup", QComboBox())
-        fill_combo(self.bm_sum_group, ["None", "Lithology", "Domain"])
+        fill_combo(self.bm_sum_group, ["None", "Lithology", "Domain", "Fault block"])
         self.bm_sum_field = QComboBox()
         self.bm_cutoffs = self._reg("bm.cutoffs", QLineEdit("0, 0.5, 1"))
         self.bm_cutoffs.setMaxLength(200)
@@ -287,7 +310,10 @@ class BlockModelMixin:
         f.addRow("Group By", self.bm_sum_group)
         f.addRow("Grade Attribute", self.bm_sum_field)
         f.addRow("Cut-offs", self.bm_cutoffs)
+        self._bm_class_rows(f)
         f.addRow(self._btn("Resource Summary", self.on_bm_summary))
+        f.addRow(self._btn("Export Report (CSV)", self.on_bm_export_report,
+                           "Saves the last Resource Summary with the classification limits that were used"))
         f.addRow("Compare attributes", self.bm_cmp_list)
         f.addRow(self._btn("Compare Grades", self.on_bm_compare,
                            "Side-by-side tonnage, mean grade and metal of the ticked attributes for the Group By and "
@@ -296,6 +322,65 @@ class BlockModelMixin:
         f.addRow(self._btn("View Block Table", self.on_bm_view_table))
         f.addRow(self._btn("Export CSV", self.on_bm_export))
         return w
+
+    def _bm_class_rows(self, f):
+        """Switches and the table of limits (one column per class) of the resource classification."""
+        self.bm_classify = self._reg("bm.classify", QCheckBox("Classify resources (M / I / Inf)"))
+        self.bm_classify.setToolTip("Classifies the blocks of the Grade Attribute and splits the report by class. The "
+                                    "limits are your decision; the result is not a compliance statement (JORC, "
+                                    "NI 43-101).")
+        self.bm_cl_support = self._reg("bm.clsupport", QCheckBox("By distance, holes and samples"))
+        self.bm_cl_support.setChecked(True)
+        self.bm_cl_kv = self._reg("bm.clkv", QCheckBox("By kriging variance"))
+        self.bm_cl_kv.setToolTip("Kriging variance / total sill; needs a grade estimated by Ordinary Kriging")
+        grid = QGridLayout()
+        for c, (name, short) in enumerate(zip(classification.CLASSES, ("Meas.", "Ind.", "Inf."), strict=True)):
+            head = QLabel(short)
+            head.setToolTip(name)
+            grid.addWidget(head, 0, c + 1)
+        for r, text in enumerate(("Distance", "Holes", "Samples", "KV / sill")):
+            grid.addWidget(QLabel(text), r + 1, 0)
+        self.bm_limits = []
+        for c, (key, lim) in enumerate(zip(("m", "i", "f"), classification.Criteria().limits(), strict=True)):
+            distance = make_spin(0.001, 1e6, lim.distance, 1, 5.0)
+            holes, samples = QSpinBox(), QSpinBox()
+            for sp, value in ((holes, lim.holes), (samples, lim.samples)):
+                sp.setRange(1, 1000)
+                sp.setValue(value)
+            kv = make_spin(0.001, 100.0, lim.kv, 3, 0.05)
+            for r, (name, sp) in enumerate((("dist", distance), ("holes", holes), ("samples", samples), ("kv", kv))):
+                self._reg("bm.cl.%s.%s" % (key, name), sp)
+                sp.setMinimumWidth(44)          # the left panel is narrow: three columns must fit
+                grid.addWidget(sp, r + 1, c + 1)
+            self.bm_limits.append((distance, holes, samples, kv))
+        f.addRow(self.bm_classify)
+        f.addRow(self.bm_cl_support)
+        f.addRow(self.bm_cl_kv)
+        f.addRow(grid)
+        for box in (self.bm_classify, self.bm_cl_support, self.bm_cl_kv):
+            box.toggled.connect(lambda _=False: self._bm_class_changed())
+        self._bm_class_changed()
+
+    def _bm_class_changed(self):
+        on = self.bm_classify.isChecked()
+        support, kv = on and self.bm_cl_support.isChecked(), on and self.bm_cl_kv.isChecked()
+        self.bm_cl_support.setEnabled(on)
+        self.bm_cl_kv.setEnabled(on)
+        for distance, holes, samples, variance in self.bm_limits:
+            for wdg in (distance, holes, samples):
+                wdg.setEnabled(support)
+            variance.setEnabled(kv)
+
+    def _bm_criteria(self):
+        limits = [classification.ClassLimits(d.value(), h.value(), s.value(), k.value())
+                  for d, h, s, k in self.bm_limits]
+        criteria = classification.Criteria(*limits, use_support=self.bm_cl_support.isChecked(),
+                                           use_kv=self.bm_cl_kv.isChecked())
+        try:
+            criteria.validate()
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
+        return criteria
 
     # ------------------------------------------------------------ grid definition
     def _bm_set(self, widget, value):
@@ -332,12 +417,44 @@ class BlockModelMixin:
     def _bm_grid_from_ui(self):
         g = bm.BlockGridSpec(self.bm_o[0].value(), self.bm_o[1].value(), self.bm_o[2].value(),
                              self.bm_d[0].value(), self.bm_d[1].value(), self.bm_d[2].value(),
-                             self.bm_n[0].value(), self.bm_n[1].value(), self.bm_n[2].value())
+                             self.bm_n[0].value(), self.bm_n[1].value(), self.bm_n[2].value(),
+                             self.bm_rot_az.value() % 360.0, self.bm_rot_dip.value())
         try:
             g.validate()
         except ValueError as exc:
             raise UserError(str(exc)) from exc
         return g
+
+    def _bm_rotation_changed(self):
+        self._bm_ext = None                 # the fitted extent was measured along the old axes
+        self._bm_update_info()
+
+    def _bm_extent_points(self, src):
+        """Points that a rotated grid has to cover (None = the corners of the bounds)."""
+        if src == "Drillholes":
+            return [t.position_at(md) for t in self.drill.trajectories.values() for md in t.depths]
+        if src == "Geological Model":
+            return [v for o in self.viewer.objects if o.group == "model" for v in o.verts]
+        return None
+
+    @guard
+    def on_bm_rotation_from_object(self):
+        objects = {o.name: o for o in self.viewer.objects if o.tris and o.group in MESH_GROUPS + ("fault",)}
+        if not objects:
+            raise UserError("There is no body or surface in the 3D scene.")
+        name, ok = QInputDialog.getItem(self, tr("Rotation from 3D Object..."), tr("Object"), sorted(objects), 0, False)
+        if not ok or name not in objects:
+            return
+        try:
+            _origin, _u, _v, n = veins.mean_plane(objects[name].verts)
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
+        dip = math.degrees(math.acos(max(-1.0, min(1.0, n[2]))))
+        strike = (math.degrees(math.atan2(n[0], n[1])) - 90.0) % 360.0 if dip > 0.01 else 0.0
+        self.bm_rot_az.setValue(strike)
+        self.bm_rot_dip.setValue(dip)
+        self.msg("Grid rotation from %s: strike %.1f, dip %.1f degrees. Press Fit Extent again." % (name, strike, dip),
+                 "Info")
 
     @guard
     def on_bm_fit(self):
@@ -360,7 +477,8 @@ class BlockModelMixin:
             raise UserError("Custom: enter the origin, block size and block counts manually.")
         d = [sp.value() for sp in self.bm_d]
         try:
-            grid = bm.fit_grid_to_bounds(b, d[0], d[1], d[2])
+            grid = bm.fit_grid_to_bounds(b, d[0], d[1], d[2], azimuth=self.bm_rot_az.value() % 360.0,
+                                         dip=self.bm_rot_dip.value(), points=self._bm_extent_points(src))
         except ValueError as exc:
             raise UserError(str(exc)) from exc
         self._bm_lock = True
@@ -370,10 +488,10 @@ class BlockModelMixin:
         self._bm_lock = False
         lo = (b[0] - 0.5 * d[0], b[2] - 0.5 * d[1], b[4] - 0.5 * d[2])
         ln = (b[1] - b[0] + d[0], b[3] - b[2] + d[1], b[5] - b[4] + d[2])
-        self._bm_ext = lo + ln
+        self._bm_ext = None if grid.rotated else lo + ln
         self._bm_update_info()
         self.msg("Extent fitted: %d x %d x %d = %s blocks." % (grid.nx, grid.ny, grid.nz,
-                                                              format(grid.total_blocks, ",")), "Success")
+                                                               format(grid.total_blocks, ",")), "Success")
 
     @guard
     def on_bm_create(self):
@@ -394,6 +512,7 @@ class BlockModelMixin:
 
     def _bm_new_model(self, model):
         self.block_model = model
+        self._bm_report = None
         self._bm_refresh_attr_combos()
         self._bm_slice_mode_changed()
         self.msg("Block grid created: %s blocks, %s active." % (format(model.grid.total_blocks, ","),
@@ -425,6 +544,7 @@ class BlockModelMixin:
         model = self._bm_require_model()
         src = ctext(self.bm_geo_src)
         sub = self.bm_sub.currentIndex() + 1
+        level, height_fn = self._bm_subblocking(model)
         if src == GEO_NONE:
             raise UserError("Choose a geological domain source (the RBF model or a mesh).")
         if src == GEO_RBF:
@@ -435,17 +555,44 @@ class BlockModelMixin:
             res, smooth = ctext(self.res_combo), self.smooth_combo.currentData()
             controls = self._interp_controls(order)
             rbf_mode = self.rbf_combo.currentData() or "auto"
+            structures, weight = self._structures(d.bounds())
+            faults = self._model_faults()
+            types = self._contact_model(order)
+            extension = self.ct_extension.value()
 
             def work(progress, cancelled):
                 b = d.bounds()
-                diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
-                samples = d.sample_geology(max(0.5, diag / 150.0), allowed=set(order))
-                clf = modelling.StratigraphicClassifier(samples, order, b, res, smooth, cancelled=cancelled,
-                                                        controls=controls, rbf_mode=rbf_mode)
-                pts, owners = bm.sub_points(model, sub)
-                labels = clf.classify(pts, progress=progress, cancelled=cancelled)
-                bm.assign_dominant(model, "lithology", labels, owners)
-                return len(set(owners))
+                if types is not None:
+                    clf = contacts.Classifier(contacts.hole_logs(d), order, types, b, res, smooth, cancelled=cancelled,
+                                              controls=controls, rbf_mode=rbf_mode, structures=structures,
+                                              structure_weight=weight, faults=faults, extension=extension)
+                else:
+                    diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
+                    samples = d.sample_geology(max(0.5, diag / 150.0), allowed=set(order))
+                    clf = modelling.StratigraphicClassifier(samples, order, b, res, smooth, cancelled=cancelled,
+                                                            controls=controls, rbf_mode=rbf_mode,
+                                                            structures=structures, structure_weight=weight,
+                                                            faults=faults)
+                if not faults:
+                    model.attributes.pop("fault_block", None)
+                    subblocks.remove_attribute(model, "fault_block")
+                if level is None:
+                    pts, owners = bm.sub_points(model, sub)
+                    labels = clf.classify(pts, progress=progress, cancelled=cancelled)
+                    bm.assign_dominant(model, "lithology", labels, owners)
+                    if faults:
+                        bm.assign_dominant(model, "fault_block", clf.blocks, owners)
+                    count = len(set(owners))
+                else:
+                    def label_fn(points):
+                        labels = clf.classify(points, cancelled=cancelled)
+                        return list(zip(labels, clf.blocks, strict=True)) if faults else [(u,) for u in labels]
+
+                    names = ["lithology", "fault_block"] if faults else ["lithology"]
+                    count = len(subblocks.refine(model, names, label_fn, level, height_fn, progress, cancelled).cells)
+                for note in clf.warns:
+                    QgsMessageLog.logMessage(tr_msg(note), LOG_TAG, lvl("Warning"))
+                return count
 
             self._run("Assigning lithology to blocks", work, lambda n: self._bm_after_geology(
                 "Lithology assigned to %s blocks." % format(n, ",")))
@@ -458,9 +605,19 @@ class BlockModelMixin:
 
         def work_mesh(progress, cancelled):
             v, t, report, info = modelling.prepare_for_inside(verts, tris, auto)
-            pts, owners = bm.sub_points(model, sub)
-            inside = meshquery.points_in_mesh(pts, v, t, progress=progress, cancelled=cancelled)
-            return bm.assign_inside(model, "domain", name, inside, owners), report, info
+            if level is None:
+                pts, owners = bm.sub_points(model, sub)
+                inside = meshquery.points_in_mesh(pts, v, t, progress=progress, cancelled=cancelled)
+                return bm.assign_inside(model, "domain", name, inside, owners), report, info
+
+            def label_fn(points):
+                inside = meshquery.points_in_mesh(points, v, t, cancelled=cancelled)
+                return [(name if flag else None,) for flag in inside]
+
+            tree = subblocks.refine(model, ["domain"], label_fn, level, height_fn, progress, cancelled)
+            fraction = [tree.shares(i, ("domain",)).get((name,), 0.0) for i in range(model.grid.total_blocks)]
+            model.attributes["domain_fraction"] = fraction
+            return sum(1 for f_ in fraction if f_ > 0), report, info
 
         def done_mesh(res):
             n, report, info = res
@@ -469,9 +626,25 @@ class BlockModelMixin:
 
         self._run("Assigning domain to blocks", work_mesh, done_mesh)
 
+    def _bm_subblocking(self, model):
+        """(sub-block level or None, topography function) for an operation that changes the block geometry."""
+        level = self.bm_sublevel.currentIndex()
+        if not level and not model.sub:
+            return None, None
+        if model.masked and self.topo is None:
+            raise UserError("The grid was clipped by a topography that is no longer there - create the grid again.")
+        return level, self.topo.height_at if model.masked else None
+
     def _bm_after_geology(self, text):
+        attrs = self.block_model.attributes
+        for key in [k for k in attrs if k.endswith(classification.SUFFIX)]:
+            del attrs[key]
         self._bm_refresh_attr_combos()
         self.msg(text, "Success")
+        model = self.block_model
+        if model.sub:
+            self.msg("The model has %s sub-blocks. Estimate the grade again to update it for them."
+                     % format(model.sub.count, ","), "Info")
         self._update_block_display()
 
     # ------------------------------------------------------------ clipping
@@ -483,6 +656,7 @@ class BlockModelMixin:
         if obj is None:
             raise UserError("Choose a mesh or surface from the 3D scene (import a wireframe or build a body first).")
         sub = self.bm_sub.currentIndex() + 1
+        level, height_fn = self._bm_subblocking(model)
         verts, tris, name = obj.verts, obj.tris, obj.name
         surface = "surface" in mode
         keep_selected = mode in ("Keep inside mesh", "Keep below surface", "Keep above surface")
@@ -491,14 +665,28 @@ class BlockModelMixin:
 
         def work(progress, cancelled):
             report = info = None
-            pts, owners = bm.sub_points(model, sub)
-            if surface:
-                heights = meshquery.surface_heights(pts, verts, tris, progress=progress, cancelled=cancelled)
-                chosen = [h is not None and (p[2] <= h if below else p[2] >= h) for p, h in zip(pts, heights, strict=False)]
-            else:
+            v, t = verts, tris
+            if not surface:
                 v, t, report, info = modelling.prepare_for_inside(verts, tris, auto)
-                chosen = meshquery.points_in_mesh(pts, v, t, progress=progress, cancelled=cancelled)
-            return bm.clip_blocks(model, chosen, owners, keep_selected), report, info
+
+            def choose(points, step=None):
+                if surface:
+                    heights = meshquery.surface_heights(points, v, t, progress=step, cancelled=cancelled)
+                    return [h is not None and (p[2] <= h if below else p[2] >= h)
+                            for p, h in zip(points, heights, strict=False)]
+                return meshquery.points_in_mesh(points, v, t, progress=step, cancelled=cancelled)
+
+            if level is None:
+                pts, owners = bm.sub_points(model, sub)
+                return bm.clip_blocks(model, choose(pts, progress), owners, keep_selected), report, info
+            tree = subblocks.refine(model, [CLIP_LABEL], lambda points: [(f_,) for f_ in choose(points)], level,
+                                    height_fn, progress, cancelled)
+            k = tree.attrs.index(CLIP_LABEL)
+            chosen = [leaf[4][k] for _i, leaf in tree.leaves()]
+            result = bm.clip_blocks(model, chosen, [], keep_selected)
+            subblocks.remove_attribute(model, CLIP_LABEL)
+            model.attributes.pop(CLIP_LABEL, None)
+            return result, report, info
 
         def done(res):
             (removed, kept), report, info = res
@@ -511,16 +699,17 @@ class BlockModelMixin:
 
     # ------------------------------------------------------------ grade estimation
     def _bm_job_samples(self, d, intervals, cut, mode, composite):
-        """Samples [(x, y, z, value, lithology)] of one element (composited when composite is not None)."""
+        """(samples [(x, y, z, value, lithology)], hole id of every sample, warnings) of one element (composited when
+        composite is not None)."""
         warnings = []
         if not intervals:
-            return None, warnings
+            return None, [], warnings
         if composite is not None:
             intervals, info = composite_intervals(intervals, **composite)
             warnings.append("Compositing: %d intervals -> %d composites of %g m" % (
                 info["in"], info["out"], composite["length"]))
         lookup = d.lithology_lookup()
-        samples = []
+        samples, holes = [], []
         for hid, f_, t_, v in intervals:
             traj = d.trajectories.get(hid)
             if traj is None:
@@ -531,7 +720,8 @@ class BlockModelMixin:
             x, y, z = traj.position_at(mid)
             lith = DrillholeData.lookup_at(lookup[hid], mid) if hid in lookup else None
             samples.append((x, y, z, min(v, cut) if mode == "cap" else v, lith or ""))
-        return samples, warnings
+            holes.append(hid)
+        return samples, holes, warnings
 
     def _bm_ellipsoid(self):
         if not self.bm_aniso.isChecked():
@@ -549,10 +739,9 @@ class BlockModelMixin:
         except ValueError as exc:
             raise UserError(str(exc)) from exc
 
-    @guard
-    def on_bm_estimate(self):
-        model = self._bm_require_model()
-        d = self._require_drill()
+    def _bm_estimation_setup(self, d):
+        """(jobs [(attribute, samples, classification.Support)], run(target, samples, attribute, progress,
+        cancelled), method) from the settings of the Block Models card; shared with the cross-validation."""
         self._need(self.assay_layer.layer(), "Assay")
         first = self._field(self.bm_assay, "Assay Field")
         fields = [first] + [self.bm_more.item(i).text() for i in range(self.bm_more.count())
@@ -565,13 +754,11 @@ class BlockModelMixin:
         ellipsoid = self._bm_ellipsoid()
         variogram = self._bm_variogram() if method == "Ordinary Kriging" else None
         restrict = self.bm_restrict.isChecked()
-        if restrict and not any(model.attributes.get("lithology", ())):
-            raise UserError("Restrict estimation by domain needs a lithology: run Assign Geology first.")
         self._check_policy_current(d)
         jobs = []
         for field in fields:
             intervals = self._ensure_analyte(d, field)
-            samples, warns = self._bm_job_samples(d, intervals, cut, mode, composite)
+            samples, holes, warns = self._bm_job_samples(d, intervals, cut, mode, composite)
             for w in warns[:3]:
                 QgsMessageLog.logMessage(tr_msg(w), LOG_TAG, lvl("Warning"))
             if samples is None:
@@ -580,25 +767,47 @@ class BlockModelMixin:
                 raise UserError("No assay samples are left after the top cut / missing trajectories.")
             attr = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in field) or "grade"
             attr += METHOD_SUFFIX[method]
-            if attr in RESERVED or attr.endswith("_n"):
+            if attr in RESERVED or attr.endswith(("_n", classification.SUFFIX)):
                 attr = "est_" + attr
-            jobs.append((attr, samples))
+            support = classification.Support(samples, holes, ellipsoid, restrict,
+                                             variogram.nugget + variogram.sill if variogram else None)
+            jobs.append((attr, samples, support))
         params = (self.bm_power.value(), self.bm_radius.value(), self.bm_min.value(), self.bm_max.value())
+
+        def run(target, samples, attr, step, cancelled):
+            if method == "IDW":
+                return estimation.estimate_idw(target, samples, attr, params[0], params[1], params[2], params[3],
+                                               restrict, "lithology", step, cancelled, ellipsoid)
+            if method == "Nearest Neighbour":
+                return estimation.estimate_nn(target, samples, attr, params[1], restrict, "lithology", step,
+                                              cancelled, ellipsoid)
+            return estimation.estimate_ok(target, samples, attr, variogram, params[1], params[2], params[3],
+                                          restrict, "lithology", step, cancelled, ellipsoid)
+        return jobs, run, method
+
+    @guard
+    def on_bm_estimate(self):
+        model = self._bm_require_model()
+        d = self._require_drill()
+        restrict = self.bm_restrict.isChecked()
+        if restrict and not any(model.attributes.get("lithology", ())):
+            raise UserError("Restrict estimation by domain needs a lithology: run Assign Geology first.")
+        jobs, run, method = self._bm_estimation_setup(d)
 
         def work(progress, cancelled):
             done = []
-            for k, (attr, samples) in enumerate(jobs):
+            for k, (attr, samples, support) in enumerate(jobs):
                 def sub_progress(p, k=k):
                     progress((k + p) / len(jobs))
-                if method == "IDW":
-                    n = estimation.estimate_idw(model, samples, attr, params[0], params[1], params[2], params[3],
-                                                restrict, "lithology", sub_progress, cancelled, ellipsoid)
-                elif method == "Nearest Neighbour":
-                    n = estimation.estimate_nn(model, samples, attr, params[1], restrict, "lithology", sub_progress,
-                                               cancelled, ellipsoid)
-                else:
-                    n = estimation.estimate_ok(model, samples, attr, variogram, params[1], params[2], params[3],
-                                               restrict, "lithology", sub_progress, cancelled, ellipsoid)
+                n = run(model, samples, attr, sub_progress, cancelled)
+                model.meta[attr] = support
+                if model.sub:
+                    model.sub.part_grades.pop(attr, None)
+                    if restrict:            # own grades for the units that are not dominant in their block
+                        subblocks.estimate_other_units(
+                            model, attr, "lithology",
+                            lambda shim, samples=samples, attr=attr: run(shim, samples, attr, None, cancelled))
+                model.attributes.pop(attr + classification.SUFFIX, None)          # the classes of the old estimate
                 done.append((attr, n))
             return done
 
@@ -625,9 +834,11 @@ class BlockModelMixin:
             return
         numeric = m.numeric_attributes()
         shown = [k for k in numeric if not k.endswith("_n")]       # grade attributes, _kv and domain fractions too
+        classed = [k for k in m.attributes if k.endswith(classification.SUFFIX)]
         keep = ctext(self.bm_color)
         self.bm_color.blockSignals(True)
-        fill_combo(self.bm_color, ["Active", "Lithology", "Domain"] + [Raw(k) for k in shown])
+        blocks = ["Fault block"] if "fault_block" in m.attributes else []
+        fill_combo(self.bm_color, ["Active", "Lithology", "Domain"] + blocks + [Raw(k) for k in shown + classed])
         i = find_value(self.bm_color, keep)
         self.bm_color.setCurrentIndex(i if i >= 0 else 0)
         self.bm_color.blockSignals(False)
@@ -678,6 +889,7 @@ class BlockModelMixin:
         """(colors per block, legend dict) for the chosen Color By attribute."""
         n = m.grid.total_blocks
         colors = [None] * n
+        self._bm_leaf_color = None          # sub-blocks: their own colour by unit / domain / fault block
         act = m.attributes["active"]
         if key == "Active":
             for i in range(n):
@@ -685,9 +897,13 @@ class BlockModelMixin:
                     colors[i] = (80, 170, 90) if act[i] else (200, 90, 90)
             return colors, {"title": tr("Active"),
                             "items": [(tr("Active"), (80, 170, 90)), (tr("air / inactive"), (200, 90, 90))]}
-        if key in ("Lithology", "Domain"):
-            col = m.attributes[key.lower()]
+        if key in CATEGORY_ATTRS:
+            col = m.attributes[CATEGORY_ATTRS[key]]
             cats = sorted({col[i] for i in range(n) if vis[i] and col[i]})
+            tree, k = m.sub, None
+            if tree and CATEGORY_ATTRS[key] in tree.attrs:
+                k = tree.attrs.index(CATEGORY_ATTRS[key])
+                cats = sorted({leaf[4][k] for i, leaf in tree.leaves() if vis[i] and leaf[4][k]})
             if key == "Lithology":
                 cmap = {c: self.lith_colors.get(c) or PALETTE[k % len(PALETTE)] for k, c in enumerate(cats)}
             else:
@@ -695,9 +911,17 @@ class BlockModelMixin:
             for i in range(n):
                 if vis[i]:
                     colors[i] = cmap.get(col[i], GRAY)
+            if k is not None:
+                self._bm_leaf_color = lambda labels: cmap.get(labels[k], GRAY)
             items = [(c, cmap[c]) for c in cats] + [(tr("(none)"), GRAY)]
             return colors, {"title": tr(key), "items": items}
         col = m.attributes[key]
+        if key.endswith(classification.SUFFIX):
+            cmap = classification.CLASS_COLORS
+            for i in range(n):
+                if vis[i]:
+                    colors[i] = cmap[col[i] or classification.UNCLASSIFIED]
+            return colors, {"title": key, "items": [(tr(c), rgb) for c, rgb in cmap.items()]}
         vals = sorted(v for i, v in enumerate(col) if vis[i] and isinstance(v, (int, float)) and v == v)
         if not vals:
             for i in range(n):
@@ -722,21 +946,22 @@ class BlockModelMixin:
             self._refresh_lists()
             return
         key = ctext(self.bm_color) or "Active"
-        if key not in ("Active", "Lithology", "Domain") and key not in m.attributes:
+        if key != "Active" and CATEGORY_ATTRS.get(key, key) not in m.attributes:
             key = "Active"              # stale choice left over from a previous model
-        numeric_key = key not in ("Active", "Lithology", "Domain")
+        numeric_key = key != "Active" and key not in CATEGORY_ATTRS and not key.endswith(classification.SUFFIX)
         mode = self.bm_slice_mode.currentIndex()
         axis = AXES[mode - 1] if mode > 0 else None
         vmin = self.bm_cut_min.value() if (self.bm_use_cut.isChecked() and numeric_key) else None
         vmax = self.bm_cut_max.value() if (self.bm_use_cut.isChecked() and numeric_key) else None
-        if key in ("Lithology", "Domain") and not any(m.attributes[key.lower()]):
+        if key in CATEGORY_ATTRS and not any(m.attributes[CATEGORY_ATTRS[key]]):
             self.msg("%s is empty - run Assign Geology first. Colouring by Active instead." % tr(key), "Warning")
             key, numeric_key = "Active", False
         vis = bm.compute_visible(m, self.bm_active_only.isChecked(), key if numeric_key else None, vmin, vmax,
                                  axis, self.bm_slice.value())
-        count = sum(vis)
+        count = sum(len(leaves) for i, leaves in m.sub.cells.items() if vis[i]) if m.sub else sum(vis)
         colors, legend = self._bm_colors(m, key, vis)
-        self._bm_cache = (vis, colors)
+        leaf_color = self._bm_leaf_color
+        self._bm_cache = (vis, colors, leaf_color)
         render = ctext(self.bm_render)
         points = render.startswith("Centroids")
         auto = (not points) and (count > MAX_SOLID_BLOCKS or (count > AUTO_POINTS_LIMIT and axis is None))
@@ -746,22 +971,23 @@ class BlockModelMixin:
             self._refresh_lists()
             self._refresh_2d()
             self.msg("%s blocks match the filter - too many to draw (limit %s). Use a slice or a cut-off."
-                     % (format(count, ","), format(MAX_DISPLAY_BLOCKS, ",")), "Warning")
+                     % (format(count, ","), format(MAX_DISPLAY_BLOCKS, ",")), "Warning", dialog=True)
             return
         if count == 0:
             self.viewer.legend = None
             self._refresh_lists()
             self._refresh_2d()
-            self.msg("No blocks match the current filter.", "Warning")
+            self.msg("No blocks match the current filter.", "Warning", dialog=True)
             return
         if points or auto:
-            obj = SceneObject("Block Model", "blockmodel", segs=bm.centroid_segments(m, vis, colors), seg_width=4.0)
+            obj = SceneObject("Block Model", "blockmodel", segs=bm.centroid_segments(m, vis, colors, leaf_color),
+                              seg_width=4.0)
             note = tr_msg("Showing centroids (%s blocks)." % format(count, ","))
             if auto:
                 note += tr_msg(" Enable Slice Mode or a cut-off for solid blocks.")
         else:
             wire = render.startswith("Wireframe")
-            mesh = bm.build_display_mesh(m, vis, colors, wireframe=wire)
+            mesh = bm.build_display_mesh(m, vis, colors, wireframe=wire, leaf_color=leaf_color)
             if wire:
                 obj = SceneObject("Block Model", "blockmodel", segs=mesh["segs"], seg_width=1.2)
             else:
@@ -778,8 +1004,9 @@ class BlockModelMixin:
         """Block rectangles for the 2D view of one section (empty when the option is off)."""
         if self.block_model is None or self._bm_cache is None or not self.bm_show2d.isChecked():
             return []
-        vis, colors = self._bm_cache
-        return bm.section_block_rects(sec, self.block_model, vis, colors, self.buffer_spin.value())
+        vis, colors, leaf_color = self._bm_cache
+        return bm.section_block_rects(sec, self.block_model, vis, colors, self.buffer_spin.value(),
+                                      leaf_color=leaf_color)
 
     # ------------------------------------------------------------ summary / table / export
     @guard
@@ -788,8 +1015,8 @@ class BlockModelMixin:
         bm.update_tonnage(m, self.bm_density.value())
         field = ctext(self.bm_sum_field)
         field = None if field in ("", "(none)") else field
-        group = {"None": None, "Lithology": "lithology", "Domain": "domain"}[ctext(self.bm_sum_group)]
-        if group and not any(m.attributes[group]):
+        group = {"None": None, **CATEGORY_ATTRS}[ctext(self.bm_sum_group)]
+        if group and not any(m.attributes.get(group) or ()):
             raise UserError("The %s attribute is empty - run Assign Geology first." % group)
         try:
             cutoffs = bm.parse_cutoffs(self.bm_cutoffs.text())
@@ -797,10 +1024,59 @@ class BlockModelMixin:
             raise UserError(str(exc)) from exc
         if cutoffs and field is None:
             raise UserError("Cut-offs need a grade attribute.")
-        rows = bm.compute_resource_summary(m, field, group, cutoffs)
+        if not self.bm_classify.isChecked():
+            self._bm_report_ready(m, field, group, cutoffs, None)
+            return
+        if field is None:
+            raise UserError("Classification needs a grade attribute.")
+        criteria = self._bm_criteria()
+
+        def work(progress, cancelled):
+            try:
+                return classification.classify(m, field, criteria, progress, cancelled)
+            except ValueError as exc:
+                raise UserError(str(exc)) from exc
+
+        def done(counts):
+            for note in accel.pop_notes():
+                QgsMessageLog.logMessage(note, LOG_TAG, lvl("Warning"))
+            self._bm_refresh_attr_combos()
+            self._bm_report_ready(m, field, group, cutoffs, criteria)
+            self.msg("Classified blocks: %d Measured, %d Indicated, %d Inferred, %d unclassified." % tuple(
+                counts[c] for c in classification.CLASSES + (classification.UNCLASSIFIED,)), "Success")
+
+        self._run("Classifying resources", work, done)
+
+    def _bm_report_ready(self, m, field, group, cutoffs, criteria):
+        class_attr = field + classification.SUFFIX if criteria is not None else None
+        rows = bm.compute_resource_summary(m, field, group, cutoffs, class_attr)
+        headers = bm.summary_columns(class_attr)
+        notes = ["Grade attribute: %s" % (field or "-")]
+        if criteria is not None:
+            if criteria.use_support:
+                notes += ["%s: distance <= %g, holes >= %d, samples >= %d" % (c, lim.distance, lim.holes, lim.samples)
+                          for c, lim in zip(classification.CLASSES, criteria.limits(), strict=True)]
+            if criteria.use_kv:
+                notes += ["%s: kriging variance / sill <= %g" % (c, lim.kv)
+                          for c, lim in zip(classification.CLASSES, criteria.limits(), strict=True)]
+        self._bm_report = (headers, rows, notes)
+        shown = rows
+        if criteria is not None:                # translated class names on screen, English in the CSV
+            shown = [[row[0], " + ".join(tr(c) for c in row[1].split(" + "))] + row[2:] for row in rows]
         suffix = tr_msg(", by %s" % group) if group else ""
-        self._bm_show_table([tr(h) for h in bm.SUMMARY_COLUMNS], rows,
+        self._bm_show_table([tr(h) for h in headers], shown,
                             tr_msg("Resource Summary - %s%s" % (tr(field or "no grade"), suffix)))
+
+    @guard
+    def on_bm_export_report(self):
+        if self._bm_report is None:
+            raise UserError("Run Resource Summary first.")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Export resource report"), "resource_report.csv", "CSV (*.csv)")
+        if not path:
+            return
+        with file_errors():
+            n = bm.export_report_csv(path, *self._bm_report)
+        self.msg("Exported %d report rows: %s" % (n, path), "Success")
 
     def _bm_show_table(self, headers, rows, title):
         self.table.clear()

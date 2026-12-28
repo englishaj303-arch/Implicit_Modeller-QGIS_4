@@ -70,6 +70,10 @@ class Accordion(QWidget):
         lay.setSpacing(0)
         self._layout = lay
 
+    def bodies(self):
+        """The body widgets of the sections, open or closed."""
+        return [body for _button, body, _title in self._sections]
+
     def addItem(self, widget, title):
         btn = _Header(self._sub)
         btn.set_title(title)

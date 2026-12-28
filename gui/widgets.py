@@ -23,6 +23,8 @@ HINTS = {
     "to": ["to", "depthto", "tom", "end"],
     "lithology": ["lithology", "lith", "rock", "rocktype", "geology", "unit", "code"],
     "assay": ["gold", "au", "grade", "assay", "value", "cu"],
+    "sazimuth": ["dipdirection", "dipdir", "dipazimuth", "strike", "azimuth", "azim", "az"],
+    "sdip": ["dip", "dipangle", "inclination", "incl"],
 }
 
 
@@ -199,6 +201,8 @@ class FieldCombo(QComboBox):
         pick = keep if keep in names else guess_field(names, self.role)
         if pick:
             self.setCurrentIndex(self.findData(pick))
+        elif self.geometry and self.role in ("x", "y", "z"):
+            self.setCurrentIndex(self.count() - 1)           # no field with such a name: take the geometry
         elif names:
             self.setCurrentIndex(0)
 

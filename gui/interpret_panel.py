@@ -2,11 +2,12 @@
 lines of unit boundaries (contacts) in the section; they are converted to 3D, saved in the QGIS project, shown in the
 3D scene and used as extra control points of the implicit model (geological model, lithology body, block lithology)."""
 from qgis.core import QgsProject
-from qgis.PyQt.QtWidgets import QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox
+from qgis.PyQt.QtWidgets import QCheckBox, QComboBox, QFormLayout, QGroupBox, QLabel, QMessageBox
 
 from ..core import interpretation
 from ..core.i18n import tr, tr_msg
 from .combo_i18n import Raw, ctext, fill_combo, find_value
+from .flow_layout import FlowLayout
 from .common import UserError, guard
 from .retranslate import mark_dynamic
 from .viewer3d import SceneObject
@@ -24,7 +25,7 @@ class InterpretationMixin:
 
     # ------------------------------------------------------------ build
     def _interpretation_toolbar(self):
-        row = QHBoxLayout()
+        row = FlowLayout()
         row.addWidget(QLabel("Interpret"))
         self.interp_mode = QComboBox()
         fill_combo(self.interp_mode, [(label, key) for label, key in MODES])
@@ -45,7 +46,6 @@ class InterpretationMixin:
         for wdg in (self.interp_unit_label, self.interp_upper, self.interp_lower_label, self.interp_lower,
                     self.interp_finish_btn, self.interp_delete_btn):
             row.addWidget(wdg)
-        row.addStretch(1)
         self.interpretations = []
         return row
 
@@ -59,7 +59,9 @@ class InterpretationMixin:
                                    "the block lithology (Assign Geology) use them.")
         self.interp_info = mark_dynamic(QLabel(""))
         self.interp_info.setWordWrap(True)
-        f.addRow(QLabel("Draw them in a 2D section: choose Interpret > Unit point or Contact point / line."))
+        how = QLabel("Draw them in a 2D section: choose Interpret > Unit point or Contact point / line.")
+        how.setWordWrap(True)
+        f.addRow(how)
         f.addRow(self.interp_use)
         f.addRow(self.interp_info)
         f.addRow(self._btn("Clear Interpretation", self.on_interp_clear, "Deletes all interpretation points and lines"))

@@ -120,10 +120,14 @@ class SectionView(_Themed):
         p.drawPolygon(QPolygonF(poly))
         # block model (behind topography and holes)
         p.setPen(Qt.PenStyle.NoPen)
-        for u0, z0, u1, z1, rgb in self.blocks:
-            col = QColor(*rgb)
+        for block in self.blocks:
+            col = QColor(*block[-1])
             col.setAlpha(170)
             p.setBrush(col)
+            if len(block) == 2:                          # outline of a block of a rotated grid
+                p.drawPolygon(QPolygonF([self._pt(u, z) for u, z in block[0]]))
+                continue
+            u0, z0, u1, z1 = block[:4]
             a, b = self._pt(u0, z1), self._pt(u1, z0)
             p.drawRect(QRectF(a.x(), a.y(), b.x() - a.x(), b.y() - a.y()))
         self._draw_bodies(p)

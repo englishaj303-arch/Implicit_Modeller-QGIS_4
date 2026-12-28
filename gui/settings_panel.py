@@ -6,10 +6,11 @@ colours...) are separate: they live in the JSON file of the Save / Open buttons.
 import os
 
 from qgis.core import QgsSettings
-from qgis.PyQt.QtCore import QLocale, QUrl
+from qgis.PyQt.QtCore import QLocale, Qt, QUrl
 from qgis.PyQt.QtGui import QColor, QDesktopServices
-from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                                 QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+                                 QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
+                                 QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..core import accel
 from ..core.i18n import LANGUAGES, get_language, set_language, tr, tr_msg
@@ -23,8 +24,9 @@ DEFAULTS = {
     "remember_theme": True, "theme": "Light", "bg_color": "",
     "remember_geometry": True,
     "remember_dir": True, "last_dir": "", "default_dir": "",
-    "use_numpy": True, "rotation_tris": 12000,
-    "msg_duration": 8, "show_success": True,
+    "use_numpy": True, "rotation_tris": 12000,          # use_numpy: all the optional libraries (the older name)
+    "lib_numpy": True, "lib_scipy": True, "lib_shapely": True,
+    "msg_duration": 8, "show_success": True, "error_dialogs": True,
 }
 
 
@@ -47,6 +49,12 @@ def resolve_language(code):
         code = "cs" if locale.lower().startswith("cs") else "en"
     return code if code in LANGUAGES else "en"
 
+
+# short texts: the whole table must fit in the side panel
+LIBRARY_STATES = {"used": ("In use", "#2e9d4f"), "off": ("Switched off", "#e08a00"),
+                  "needs_numpy": ("Needs NumPy", "#e08a00"), "missing": ("Not installed", "#8a8a8a"),
+                  "unused": ("Not used yet", "#8a8a8a")}
+LIBRARY_HEADERS = ("Library", "Version", "Status", "Used for")
 
 HELP_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "HELP.md")      # next to the plugin
 
@@ -94,7 +102,8 @@ class SettingsMixin:
         if not os.path.isfile(HELP_PATH):
             raise UserError("The help file HELP.md was not found in the plugin folder: %s" % HELP_PATH)
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(HELP_PATH)):
-            self.msg("HELP.md could not be opened automatically - open it from: %s" % HELP_PATH, "Warning")
+            self.msg("HELP.md could not be opened automatically - open it from: %s" % HELP_PATH, "Warning",
+                     dialog=True)
 
     def _build_settings_tab(self):
         page = QWidget()
@@ -133,12 +142,6 @@ class SettingsMixin:
 
         perf = QGroupBox("Performance")
         f = QFormLayout(perf)
-        self.np_check = QCheckBox("Use NumPy when available (faster, more points)")
-        self.np_check.setEnabled(accel.numpy_available())
-        self.np_check.setToolTip("NumPy ships with QGIS. On any error the computation is repeated automatically in pure Python."
-                                 if accel.numpy_available() else "NumPy is not available - pure Python is used.")
-        self.np_check.toggled.connect(self._on_numpy)
-        f.addRow(self.np_check)
         self.set_rot = QSpinBox()
         self.set_rot.setRange(1000, 100000)
         self.set_rot.setSingleStep(1000)
@@ -146,6 +149,7 @@ class SettingsMixin:
         self.set_rot.valueChanged.connect(self._on_rotation_tris)
         f.addRow("Max triangles while rotating", self.set_rot)
         outer.addWidget(perf)
+        outer.addWidget(self._build_library_box())
 
         msgs = QGroupBox("Messages")
         f = QFormLayout(msgs)
@@ -157,6 +161,10 @@ class SettingsMixin:
         self.set_success = QCheckBox("Show success messages")
         self.set_success.toggled.connect(lambda on: self._store("show_success", on))
         f.addRow(self.set_success)
+        self.set_dialogs = QCheckBox("Show errors in a window")
+        self.set_dialogs.setToolTip("An action that fails also opens a message window")
+        self.set_dialogs.toggled.connect(self._on_error_dialogs)
+        f.addRow(self.set_dialogs)
         outer.addWidget(msgs)
 
         helpbox = QGroupBox("Help")
@@ -184,7 +192,103 @@ class SettingsMixin:
         self.set_version = mark_dynamic(QLabel(""))
         outer.addWidget(self.set_version)
         outer.addStretch(1)
-        return page          # lives in the left accordion, which already scrolls
+        return page          # lives in the side panel, which already scrolls
+
+    def _build_library_box(self):
+        """Table of the optional libraries: version, state and a check box for every one that the plugin uses."""
+        box = QGroupBox("Optional acceleration libraries")
+        # the table can be redrawn (a language switch) before the settings are loaded
+        self._library_on = {key: True for key, lib in accel.LIBRARIES.items() if lib[1]}
+        v = QVBoxLayout(box)
+        self.np_check = QCheckBox("Switch off all libraries")
+        self.np_check.setToolTip("One switch for all of them; the plugin then runs in pure Python.")
+        self.np_check.toggled.connect(self._on_libraries_master)
+        v.addWidget(self.np_check)
+        self.lib_table = QTableWidget(len(accel.LIBRARIES), len(LIBRARY_HEADERS))
+        self.lib_table.verticalHeader().setVisible(False)
+        self.lib_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.lib_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        header = self.lib_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        self.lib_table.setMinimumHeight(200)
+        self.lib_table.itemChanged.connect(self._on_library_item)
+        v.addWidget(self.lib_table)
+        self.lib_running = mark_dynamic(QLabel(""))
+        self.lib_running.setWordWrap(True)
+        v.addWidget(self.lib_running)
+        note = QLabel("None of them is required: without a library the plugin uses its own pure Python code. Untick a "
+                      "library in the table to switch off only that one. SciPy works only together with NumPy.")
+        note.setWordWrap(True)
+        v.addWidget(note)
+        refresh = QPushButton("Refresh")
+        refresh.setToolTip("Looks for the libraries again")
+        refresh.clicked.connect(lambda checked=False: self.on_refresh_libraries())
+        v.addWidget(refresh)
+        return box
+
+    def _libs_refresh(self):
+        """Fills the table with the current state (and the active language)."""
+        self.lib_table.blockSignals(True)
+        self.lib_table.setHorizontalHeaderLabels([tr(h) for h in LIBRARY_HEADERS])
+        for row, (key, name, version, state, purpose) in enumerate(accel.library_status()):
+            label, color = LIBRARY_STATES[state]
+            for col, text in enumerate((name, version, tr(label), tr(purpose))):
+                item = QTableWidgetItem(text)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                item.setToolTip(text)
+                if col == 0 and accel.LIBRARIES[key][1] is not None:
+                    item.setData(Qt.ItemDataRole.UserRole, key)
+                    if state != "missing":
+                        # ticked only when really in use; greyed when it cannot be switched on here
+                        fixed = state == "needs_numpy" or self.np_check.isChecked()
+                        item.setFlags(Qt.ItemFlag.NoItemFlags if fixed
+                                      else Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                        item.setCheckState(Qt.CheckState.Checked if state == "used" else Qt.CheckState.Unchecked)
+                if col == 2:
+                    item.setForeground(QColor(color))
+                self.lib_table.setItem(row, col, item)
+        self.lib_table.blockSignals(False)
+        self._libs_fit()
+        self.lib_running.setText(tr_msg("Running in: %s" % tr(accel.engine_name())))
+
+    def _libs_fit(self):
+        """The table asks for the width of its columns, so that the side panel can show all of them."""
+        self.lib_table.resizeColumnsToContents()
+        widths = [self.lib_table.columnWidth(c) for c in range(3)]
+        if all(isinstance(w, int) for w in widths):
+            self.lib_table.setMinimumWidth(min(sum(widths) + 100, 420))
+            rows = self.lib_table.verticalHeader().length() + self.lib_table.horizontalHeader().height()
+            self.lib_table.setMinimumHeight(rows + 22)
+
+    def _on_library_item(self, item):
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if item.column() != 0 or key not in self._library_on:
+            return
+        on = item.checkState() == Qt.CheckState.Checked
+        self._library_on[key] = on
+        accel.set_library_enabled(key, on)
+        self._store("lib_" + key, on)
+        self._libraries_changed()
+
+    def _on_error_dialogs(self, on):
+        self.error_dialogs = bool(on)
+        self._store("error_dialogs", on)
+
+    def _on_libraries_master(self, off):
+        accel.set_enabled(not off)
+        self._store("use_numpy", not off)
+        self._libraries_changed()
+
+    def _libraries_changed(self):
+        if not getattr(self, "_loading_settings", False):
+            self._libs_refresh()
+            self.viewer._invalidate()           # the 3D image depends on NumPy
+
+    @guard
+    def on_refresh_libraries(self):
+        accel.refresh()
+        self._libs_refresh()
 
     # ------------------------------------------------------------ load / apply
     def _load_settings(self):
@@ -197,16 +301,22 @@ class SettingsMixin:
             self.set_remember_geometry.setChecked(self._setting("remember_geometry"))
             self.set_remember_dir.setChecked(self._setting("remember_dir"))
             self.set_default_dir.setText(self._setting("default_dir"))
-            self.np_check.setChecked(self._setting("use_numpy") and accel.numpy_available())
+            self.np_check.setChecked(not self._setting("use_numpy"))
+            accel.set_enabled(bool(self._setting("use_numpy")))
+            self._library_on = {key: self._setting("lib_" + key) for key, lib in accel.LIBRARIES.items() if lib[1]}
+            for key, on in self._library_on.items():
+                accel.set_library_enabled(key, on)
             self.set_rot.setValue(max(1000, min(100000, self._setting("rotation_tris"))))
             self.set_dur.setValue(max(1, min(60, self._setting("msg_duration"))))
             self.set_success.setChecked(self._setting("show_success"))
+            self.set_dialogs.setChecked(self._setting("error_dialogs"))
             if self.set_remember_dir.isChecked():
                 self._last_dir = self._setting("last_dir")
-            accel.set_enabled(self.np_check.isChecked())
+            accel.set_enabled(not self.np_check.isChecked())
             self.viewer.fast_max_tris = self.set_rot.value()
             self.msg_duration = self.set_dur.value()
             self.show_success = self.set_success.isChecked()
+            self.error_dialogs = self.set_dialogs.isChecked()
             self._apply_language(self._setting("language"))
             theme = self._setting("theme") if self.set_remember_theme.isChecked() else "Light"
             select_value(self.theme_combo, theme if theme in ("Light", "Dark") else "Light")
@@ -248,10 +358,6 @@ class SettingsMixin:
     def _on_remember_dir(self, on):
         self._store("remember_dir", on)
         self._store("last_dir", self._last_dir if on else "")
-
-    def _on_numpy(self, on):
-        accel.set_enabled(on)
-        self._store("use_numpy", on)
 
     def _on_rotation_tris(self, value):
         self.viewer.fast_max_tris = value

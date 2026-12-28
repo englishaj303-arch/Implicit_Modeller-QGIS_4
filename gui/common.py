@@ -16,7 +16,7 @@ def lvl(name):
 
 
 class UserError(Exception):
-    """Input error the user should fix (shown in the message bar)."""
+    """Input error the user should fix (shown in the message bar and in a dialog)."""
 
 
 @contextlib.contextmanager
@@ -29,22 +29,22 @@ def file_errors():
 
 
 def call_guarded(win, fn, *a, **k):
-    """Calls fn(*a, **k) and turns its exceptions into message-bar messages (returns None then). Used for button
+    """Calls fn(*a, **k) and turns its exceptions into messages and an error dialog (returns None then). Used for button
     handlers (see guard) and for the callbacks of background tasks, whose exceptions would otherwise reach QGIS."""
     try:
         return fn(*a, **k)
     except UserError as e:
-        win.msg(str(e), "Warning")
+        win.msg(str(e), "Warning", dialog=True)
     except Cancelled:
         win.msg("Operation cancelled.", "Info")
     except Exception as e:  # noqa: BLE001
         QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG, lvl("Critical"))
-        win.msg("Unexpected error: %s (details in Log Messages > Implicit Modeller)" % e, "Critical")
+        win.msg("Unexpected error: %s (details in Log Messages > Implicit Modeller)" % e, "Critical", dialog=True)
     return None
 
 
 def guard(fn):
-    """Turns exceptions raised in a button handler into message-bar messages."""
+    """Turns exceptions raised in a button handler into messages and an error dialog."""
     @functools.wraps(fn)
     def wrapper(self, *a, **k):
         return call_guarded(self, fn, self, *a, **k)

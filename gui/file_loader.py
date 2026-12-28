@@ -1,5 +1,6 @@
 """Opening data files as QGIS layers: delimited text, Excel / OpenDocument sheets, GeoJSON, GeoPackage, Shapefile,
 DBF, DEM rasters and point clouds. Everything goes through QGIS's own providers (no extra dependencies)."""
+import hashlib
 import os
 import tempfile
 from pathlib import Path
@@ -127,7 +128,9 @@ def _open_sheet_without_gdal(path, ext, parent):
         if not ok:
             return None
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in "%s__%s" % (os.path.splitext(base)[0], sheet))
-    csv_path = spreadsheet.write_csv(sheets[sheet], os.path.join(_temp_dir(), safe[:120] + ".csv"))
+    # the full path and the exact sheet name make the file unique: equal names in two folders must not overwrite
+    digest = hashlib.sha256(("%s\0%s" % (path, sheet)).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    csv_path = spreadsheet.write_csv(sheets[sheet], os.path.join(_temp_dir(), "%s_%s.csv" % (safe[:96], digest)))
     QgsMessageLog.logMessage("%s was read without GDAL (sheet %s, temporary copy %s)" % (base, sheet, csv_path),
                              "Implicit Modeller", Qgis.MessageLevel.Info)
     return _checked(QgsVectorLayer(tableio.delimited_uri(csv_path), "%s - %s" % (base, sheet), "delimitedtext"),

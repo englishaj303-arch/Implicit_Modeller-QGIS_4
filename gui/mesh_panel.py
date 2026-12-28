@@ -75,10 +75,10 @@ class MeshQualityMixin:
         if len(obj.tris) > CHECK_LIMIT_TRIANGLES:
             return None
         key = (len(obj.verts), len(obj.tris))
-        hit = self._mesh_reports.get(id(obj))
+        hit = self._mesh_reports.get(obj.uid)
         if hit is None or hit[0] != key:
             hit = (key, meshquery.analyze_mesh(obj.verts, obj.tris))
-            self._mesh_reports[id(obj)] = hit
+            self._mesh_reports[obj.uid] = hit
         return hit[1]
 
     def _problem_texts(self, name, report):
@@ -95,7 +95,7 @@ class MeshQualityMixin:
             return meshquery.analyze_mesh(verts, tris)
 
         def done(rep):
-            self._mesh_reports[id(obj)] = ((len(verts), len(tris)), rep)
+            self._mesh_reports[obj.uid] = ((len(verts), len(tris)), rep)
             self._bm_show_table([tr("Check"), tr("Value"), tr("Status")], self._report_rows(rep),
                                 tr_msg("Mesh quality - %s" % name))
             if self.mesh_highlight.isChecked():

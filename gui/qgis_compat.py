@@ -140,7 +140,7 @@ def reverse_xy(fn):
     direction = enum_member(Qgis, "TransformDirection", "Reverse")
     if direction is None:
         from qgis.core import QgsCoordinateTransform
-        direction = QgsCoordinateTransform.ReverseTransform
+        direction = QgsCoordinateTransform.TransformDirection.ReverseTransform
 
     def back(x, y):
         try:

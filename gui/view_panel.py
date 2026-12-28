@@ -10,6 +10,7 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QHBoxLayout,
 
 from ..core import viewstate
 from ..core.i18n import tr
+from .flow_layout import FlowLayout
 from .combo_i18n import Raw, ctext, fill_combo
 from .common import UserError, file_errors, guard
 from .retranslate import mark_dynamic
@@ -30,9 +31,12 @@ class ViewPanelMixin:
         lay = QVBoxLayout(bar)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
-        # row 1: depth mode and clipping planes
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Depth"))
+        # one line (wrapping on a narrow window): depth mode, clipping planes, bookmarks, export
+        row = FlowLayout()
+        depth = QWidget()                                    # a label stays on the line of its control
+        depth_row = QHBoxLayout(depth)
+        depth_row.setContentsMargins(0, 0, 0, 0)
+        depth_row.addWidget(QLabel("Depth"))
         self.depth_combo = self._reg("view.depth", QComboBox())
         fill_combo(self.depth_combo, [("Painter (fast)", "painter"), ("Z-buffer", "zbuffer"),
                                       ("Z-buffer, smooth (2x)", "zbuffer2x")])
@@ -41,8 +45,8 @@ class ViewPanelMixin:
                                     "boreholes and sections, and exact blending of translucent surfaces (needs NumPy; "
                                     "the painter's algorithm is used while rotating and when the scene is too large)")
         self.depth_combo.currentIndexChanged.connect(lambda _=0: self._depth_changed())
-        row.addWidget(self.depth_combo)
-        row.addSpacing(10)
+        depth_row.addWidget(self.depth_combo)
+        row.addWidget(depth)
         self.btn_clip = QToolButton()
         self.btn_clip.setText("Clip planes")
         self.btn_clip.setCheckable(True)
@@ -82,29 +86,30 @@ class ViewPanelMixin:
         self.clip_outline.setToolTip("Draw a line where a clipping plane cuts a surface")
         self.clip_outline.toggled.connect(lambda on: self.viewer.set_cut_outline(on))
         clip_lay.addWidget(self.clip_outline)
-        row.addStretch(1)
         lay.addLayout(row)
         lay.addWidget(clip_row)
-        # row 2: bookmarks and export
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("Saved views"))
+        saved = QWidget()
+        saved_row = QHBoxLayout(saved)
+        saved_row.setContentsMargins(8, 0, 0, 0)
+        saved_row.addWidget(QLabel("Saved views"))
         self.bookmark_combo = QComboBox()
         self.bookmark_combo.setMinimumWidth(150)
         self.bookmark_combo.activated.connect(self._bookmark_chosen)
-        row2.addWidget(self.bookmark_combo)
-        row2.addWidget(self._btn("Save View", self.on_save_view, "Saves the camera position and the clipping planes "
-                                                                 "under a name (kept in the QGIS project)"))
-        row2.addWidget(self._btn("Delete View", self.on_delete_view, "Deletes the chosen saved view"))
-        row2.addSpacing(12)
+        saved_row.addWidget(self.bookmark_combo)
+        row.addWidget(saved)
+        row.addWidget(self._btn("Save View", self.on_save_view, "Saves the camera position and the clipping planes "
+                                "under a name (kept in the QGIS project)"))
+        row.addWidget(self._btn("Delete View", self.on_delete_view, "Deletes the chosen saved view"))
         self.export_scale = self._reg("view.exportscale", QComboBox())
         fill_combo(self.export_scale, list(EXPORT_SCALES))
         self.export_scale.setToolTip("Image size relative to the 3D view")
         self.export_transparent = self._reg("view.exporttransparent", QCheckBox("Transparent background"))
-        row2.addWidget(self._btn("Export Image...", self.on_export_view, "Saves the 3D view as a PNG / JPEG image"))
-        row2.addWidget(self.export_scale)
-        row2.addWidget(self.export_transparent)
-        row2.addStretch(1)
-        lay.addLayout(row2)
+        row.addWidget(self._btn("Export Image...", self.on_export_view, "Saves the 3D view as a PNG / JPEG image"))
+        row.addWidget(self.export_scale)
+        row.addWidget(self.export_transparent)
+        self.layers_check = self._reg("ui.layers", QCheckBox("Layers"))
+        self.layers_check.setToolTip("Shows the lists of the 3D layers and of the sections under the views")
+        row.addWidget(self.layers_check)
         self.bookmarks = {}
         self._bookmarks_load()
         QgsProject.instance().readProject.connect(self._on_project_read)

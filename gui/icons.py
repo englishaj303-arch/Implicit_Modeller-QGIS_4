@@ -11,6 +11,7 @@ _BY_TITLE = {
     "Geological Models": "geological_models",
     "Block Models": "block_models",
     "Charts": "charts",
+    "Validation": "validation",
     "Data": "data",
     "Settings": "settings",
 }

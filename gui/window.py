@@ -10,12 +10,12 @@ from functools import partial
 from qgis.core import (QgsApplication, QgsFeedback, QgsMessageLog, QgsPointCloudLayer, QgsProject,
                        QgsRasterLayer)
 from qgis.gui import QgsColorDialog
-from qgis.PyQt.QtCore import QSize, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QIcon, QPixmap
 from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox,
-                                 QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                                 QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                  QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
-                                 QScrollArea, QSpinBox, QToolButton,
+                                 QSpinBox, QToolButton,
                                  QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
                                  QWidget)
 
@@ -25,6 +25,8 @@ from ..core import meshio
 from ..core import assays as assaylib
 from ..core import crsrows
 from ..core.progress import EtaEstimator, format_duration
+from ..core import contacts
+from ..core import faults as faultlib
 from ..core import interpretation, modelling, stats, viewstate
 from ..core.export import write_obj
 from ..core.section import build_section
@@ -32,11 +34,15 @@ from ..core.topography import Topography
 from ..core.util import PALETTE, category_colors, percentile, ramp_color, to_float
 from . import qgis_compat
 from .accordion import Accordion
+from .chronology_panel import ChronologyMixin
 from .block_panel import BlockModelMixin
 from .combo_i18n import ctext, fill_combo, select_value
 from .assay_panel import AssayPanelMixin
 from .data_panel import DataPanelMixin
 from .geostat_panel import GeostatMixin
+from .faults_panel import FaultsMixin
+from .flow_layout import FlowLayout
+from .progress_dialog import ProgressDialog
 from .interpret_panel import InterpretationMixin
 from .mesh_panel import MeshQualityMixin
 from .section_panel import SectionToolsMixin
@@ -44,8 +50,11 @@ from .view_panel import ViewPanelMixin
 from .common import LOG_TAG, UserError, call_guarded, file_errors, guard, lvl, make_spin
 from .file_loader import HELP, format_help, open_file_as_layer, table_filter, topo_filter
 from .icons import icon
-from .retranslate import mark_dynamic, retranslate_widgets
+from .retranslate import mark_dynamic, retranslate_widgets, set_text
 from .settings_panel import SettingsMixin, plugin_version
+from .side_panel import SidePanel
+from .structural_panel import StructuralMixin
+from .validation_panel import ValidationMixin
 from .tasks import FuncTask
 from .viewer3d import FOV, SceneObject, Viewer3D
 from .widgets import GEOM_X, GEOM_Y, GEOM_Z, ColorButton, FieldCombo, LayerCombo
@@ -64,7 +73,9 @@ MAX_CONFIG_BYTES = 5 * 1024 * 1024      # settings files are a few kB; larger fi
 
 
 class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, MeshQualityMixin, SectionToolsMixin,
-                             InterpretationMixin, ViewPanelMixin, SettingsMixin, BlockModelMixin, QMainWindow):
+                             InterpretationMixin, StructuralMixin, FaultsMixin, ChronologyMixin,
+                             ValidationMixin, ViewPanelMixin, SettingsMixin,
+                             BlockModelMixin, QMainWindow):
     """Stand-alone non-modal window above the main QGIS window."""
 
     visibilityChanged = pyqtSignal(bool)
@@ -79,6 +90,8 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.plot_segs = []
         self.sections = []          # [(SectionData, SceneObject)]
         self.lith_colors = {}
+        self.error_dialogs, self._box_open = True, False
+        self.task_dialog = ProgressDialog(self, self._cancel_task)
         self._task = None
         self._on_cancel = None               # extra cancel action of the running task (e.g. QgsFeedback.cancel)
         self._crs_announced = set()          # reprojection messages already shown (layer id, CRS pair)
@@ -93,6 +106,10 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self._load_settings()               # language, theme, window geometry, folders, NumPy, ...
         self._interp_load()                 # saved interpretation points of the project (once, not on every translation)
         QgsProject.instance().readProject.connect(self._on_project_read_interp)
+        QgsProject.instance().readProject.connect(self._on_project_read_faults)
+        QgsProject.instance().readProject.connect(self._contacts_load)
+        QgsProject.instance().cleared.connect(self._contacts_load)
+        QgsProject.instance().cleared.connect(self._on_project_read_faults)      # a new project has no faults
 
     # ================================================================ UI
     def _build_ui(self):
@@ -101,17 +118,17 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         outer.setContentsMargins(4, 4, 4, 4)
         split = QSplitter(Qt.Orientation.Horizontal)
         self.left = self._build_left()
-        self._data_connect()
+        outer.addWidget(self._build_top())
         split.addWidget(self.left)
         split.addWidget(self._build_right())
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
-        split.setSizes([290, 820])
+        split.setChildrenCollapsible(False)
+        self.left.attach(split)
         outer.addWidget(split, 1)
         row = QHBoxLayout()
         self.status = mark_dynamic(QLabel(tr("Ready.")))
         self.status.setTextFormat(Qt.TextFormat.PlainText)       # object / layer names may contain < >
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setMaximumWidth(220)
@@ -125,11 +142,16 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         outer.addLayout(row)
         self.viewer.statusMessage.connect(self.status.setText)
         self.setCentralWidget(root)
+        self._data_connect()                 # reads the viewer and the combos, so everything must exist by now
+        self._faults_load()                  # the faults of the open project
+        self._contacts_load()
         self.setMinimumSize(900, 560)
         self.resize(1320, 840)
+        self.left.refresh_width()
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.left.refresh_width()           # the real window size is known only now
         self.visibilityChanged.emit(True)
 
     def closeEvent(self, event):
@@ -140,10 +162,14 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
     def retranslate_ui(self):
         """Re-applies the active language to everything that is already on screen."""
         retranslate_widgets(self)
+        self.left.refresh_width()
         self._update_topo_widgets()
         self._bm_update_info()
         self._data_refresh()
+        self._libs_refresh()
         self._interp_refresh_units()
+        self._faults_refresh()
+        self._contacts_refresh()
         self.set_version.setText(tr_msg("Implicit Modeller %s (QGIS 4)" % plugin_version()))
         self._refresh_lists()
         for button in self.findChildren(ColorButton):
@@ -200,7 +226,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
 
     # ---------------------------------------------------------------- left
     def _build_left(self):
-        tb = Accordion(exclusive=True)
+        tb = SidePanel()
         data_page = self._page_data()
         tb.addItem(data_page, "Data")
         tb.addItem(self._page_topography(), "Topography")
@@ -209,19 +235,9 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         tb.addItem(self._page_models(), "Geological Models")
         tb.addItem(self._page_blocks(), "Block Models")
         tb.addItem(self._page_charts(), "Charts")
+        tb.addItem(self._page_validation(), "Validation")
         tb.addItem(self._build_settings_tab(), "Settings")
-        holder = QWidget()
-        hl = QVBoxLayout(holder)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.addWidget(tb)
-        hl.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setMinimumWidth(270)
-        scroll.setWidget(holder)
-        return scroll
+        return tb
 
     def _page_topography(self):
         w = QWidget()
@@ -428,6 +444,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.chrono.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.chrono.setMinimumHeight(140)
         lay.addWidget(self.chrono, 1)
+        lay.addWidget(self._page_contacts())
         lay.addWidget(self._btn("Build Model", self.on_build_model))
         box = QGroupBox("Model Type")
         f = QFormLayout(box)
@@ -453,9 +470,14 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
                                   "tens of thousands of points can be used without thinning them hard. Automatic uses "
                                   "the local solver above about 1,500 control points.")
         f.addRow("RBF solver", self.rbf_combo)
+        for combo in (self.smooth_combo, self.rbf_combo):        # long items must not widen the left panel
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
         lay.addWidget(box)
         lay.addWidget(self._page_clip_models())
         lay.addWidget(self._page_interpretation())
+        lay.addWidget(self._page_structures())
+        lay.addWidget(self._page_faults())
         return w
 
     def _page_charts(self):
@@ -518,14 +540,14 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         return inner
 
     # ---------------------------------------------------------------- right
-    def _build_right(self):
+    def _build_top(self):
+        """The two tool rows over the whole width of the window."""
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
-        top = QHBoxLayout()
+        top = FlowLayout()
         top.addWidget(self._icon_btn("save", self.on_save_config, "Save settings to JSON"))
         top.addWidget(self._icon_btn("open", self.on_load_config, "Load settings from JSON"))
-        top.addSpacing(12)
         top.addWidget(self._icon_btn("brush", self.on_clear_3d, "Clear 3D - removes all objects from the 3D view"))
         for name, view, tip in (("view_top", "top", "Top view"), ("view_bottom", "bottom", "Bottom view"),
                                 ("view_left", "left", "Left view"), ("view_right", "right", "Right view"),
@@ -533,19 +555,33 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             top.addWidget(self._icon_btn(name, lambda v=view: self.viewer.set_view(v), tip))
         top.addWidget(self._btn("Front", lambda: self.viewer.set_view("front"), "Front view"))
         top.addWidget(self._btn("Fit", lambda: self.viewer.fit(), "Fit the view to the scene"))
-        top.addStretch(1)
-        top.addWidget(QLabel("Model background theme"))
+        self.sec_color = self._reg("section.color", ColorButton((220, 0, 0)))
+        self.sec_color.setMinimumWidth(56)
+        self.sec_depth = self._reg("section.depth", make_spin(0.0, 1e6, 250.0, 2, 10.0))
+        self.sec_depth.setToolTip("Vertical extent of the section: bottom = lowest topography point along the trace - "
+                                  "Section Depth")
         self.theme_combo = self._reg("ui.theme", QComboBox())
         fill_combo(self.theme_combo, ["Light", "Dark"])
         self.theme_combo.currentIndexChanged.connect(lambda _=0: self.on_theme(ctext(self.theme_combo)))
-        top.addWidget(self.theme_combo)
-        top.addWidget(QLabel("Background Color"))
         self.bg_button = self._reg("ui.bg", ColorButton((225, 240, 248)))
-        self.bg_button.setMinimumWidth(90)
+        self.bg_button.setMinimumWidth(56)
         self.bg_button.colorChanged.connect(self._apply_bg)
-        top.addWidget(self.bg_button)
+        for text, widget in (("Section Color", self.sec_color), ("Section Depth", self.sec_depth),
+                             ("Model background theme", self.theme_combo), ("Background Color", self.bg_button)):
+            pair = QWidget()                                 # a label stays on the line of its control
+            row = QHBoxLayout(pair)
+            row.setContentsMargins(8, 0, 0, 0)
+            row.addWidget(QLabel(text))
+            row.addWidget(widget)
+            top.addWidget(pair)
         lay.addLayout(top)
         lay.addWidget(self._build_view_bar())
+        return w
+
+    def _build_right(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
 
         self.viewer = Viewer3D()
         self._view_bar_ready()
@@ -587,7 +623,9 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.tabs.addTab(tw, "Tables")
         lay.addWidget(self.tabs, 1)
 
-        bottom = QHBoxLayout()
+        self.layers_box = QWidget()
+        bottom = QHBoxLayout(self.layers_box)
+        bottom.setContentsMargins(0, 0, 0, 0)
         self.list3d = QListWidget()
         self.list3d.setMaximumHeight(90)
         self.list3d.setToolTip("3D layers - tick to show/hide, right-click for the menu")
@@ -602,18 +640,14 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.list2d.currentRowChanged.connect(lambda _=0: self._refresh_2d())
         bottom.addWidget(self.list3d, 1)
         bottom.addWidget(self.list2d, 1)
-        form = QFormLayout()
-        self.sec_depth = self._reg("section.depth", make_spin(0.0, 1e6, 250.0, 2, 10.0))
-        self.sec_color = self._reg("section.color", ColorButton((220, 0, 0)))
-        form.addRow("Section Depth", self.sec_depth)
-        form.addRow("Section Color", self.sec_color)
-        self.sec_depth.setToolTip("Vertical extent of the section: bottom = lowest topography point along the trace - Section Depth")
-        bottom.addLayout(form, 1)
-        lay.addLayout(bottom)
+        self.layers_box.setVisible(False)
+        self.layers_check.toggled.connect(self.layers_box.setVisible)
+        lay.addWidget(self.layers_box)
         return w
 
     # ================================================================ helpers
-    def msg(self, text, level="Info"):
+    def msg(self, text, level="Info", dialog=False):
+        """Status line, message bar and log; dialog=True also opens a message window (errors of an action)."""
         text = tr_msg(text)
         self.status.setText(text)
         if not (level == "Success" and not self.show_success):
@@ -623,6 +657,24 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             except Exception as exc:  # noqa: BLE001 - the message bar must not crash the plugin
                 QgsMessageLog.logMessage("message bar failed: %s" % exc, LOG_TAG, lvl("Warning"))
         QgsMessageLog.logMessage(text, LOG_TAG, lvl(level))
+        if dialog and self.error_dialogs:
+            # after the current handler / task callback has returned: a dialog runs its own event loop
+            QTimer.singleShot(0, lambda: self._message_box(text, level))
+
+    def _message_box(self, text, level):
+        if not self._alive or self._box_open:
+            return
+        critical = level == "Critical"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical if critical else QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr("Error") if critical else tr("Warning"))
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        self._box_open = True
+        try:
+            box.exec()
+        finally:
+            self._box_open = False
 
     def _run(self, description, func, on_success, on_cancel=None):
         if self._task is not None:
@@ -640,6 +692,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.progress.show()
         self.btn_cancel.show()
         self.status.setText(description + " …")
+        self.task_dialog.start(description)
         self._t0 = time.time()
         QgsApplication.taskManager().addTask(task)
 
@@ -648,6 +701,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.progress.setValue(int(value))
         now = time.time()
         eta = self._eta.update(value / 100.0, now)
+        self.task_dialog.update_progress(value, eta)
         if now - self._status_at < 0.5 or self._task is None:
             return
         self._status_at = now
@@ -662,11 +716,13 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self.left.setEnabled(True)
         self.progress.hide()
         self.btn_cancel.hide()
+        self.task_dialog.finish()
 
     def shutdown(self):
         """Called by plugin.unload(): cancels the running task and disconnects signals so callbacks do not touch destroyed widgets."""
         self._alive = False
         task, self._task = self._task, None
+        self.task_dialog.finish()
         if task is not None:
             with contextlib.suppress(RuntimeError):      # the C++ task object may no longer exist
                 task.cancel()
@@ -686,9 +742,9 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         self._task_end()
         QgsMessageLog.logMessage(tb, LOG_TAG, lvl("Critical"))
         if isinstance(exc, (ValueError, UserError)):
-            self.msg(str(exc), "Warning")
+            self.msg(str(exc), "Warning", dialog=True)
         else:
-            self.msg("Computation failed: %s (details in Log Messages)" % exc, "Critical")
+            self.msg("Computation failed: %s (details in Log Messages)" % exc, "Critical", dialog=True)
 
     def _task_cancelled(self):
         if not self._alive:
@@ -1026,18 +1082,18 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             self.msg("There is no surface to snap to in 3D yet - points will be placed on a horizontal plane. "
                      "Create the topography first.", "Warning")
         self.tabs.setCurrentIndex(0)
-        self.btn_section.setText("Cancel digitizing")
+        set_text(self.btn_section, "Cancel digitizing")
         self.viewer.start_digitizing()
         self.viewer.setFocus()
         self.status.setText(tr_msg("Section digitising: click in the 3D view; right click or Enter = finish."))
 
     def _dig_cancelled(self):
-        self.btn_section.setText("Create Section")
+        set_text(self.btn_section, "Create Section")
         self.status.setText(tr_msg("Section digitising finished."))
 
     @guard
     def on_section_digitized(self, pts):
-        self.btn_section.setText("Create Section")
+        set_text(self.btn_section, "Create Section")
         self._register_section(pts)
 
     def _register_section(self, pts):
@@ -1192,6 +1248,7 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
             txt += tr(" Warnings: ") + "; ".join(tr_msg(w) for w in d.warnings[:3]) + (" …" if len(d.warnings) > 3 else "")
         self.msg(txt, "Warning" if d.warnings else "Success")
         self._holes_refresh()
+        self._contacts_refresh()
         self._interp_refresh_units()
         self._data_schedule()
         if then:
@@ -1267,6 +1324,9 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
     # ================================================================ wireframing
     def _require_drill(self):
         if self.drill is None or not self.drill.trajectories:
+            if self.collar_layer.layer() is None:
+                raise UserError("No input data were imported: load data first (the Data card), or use the layers of "
+                                "the project.")
             raise UserError("Load the drillhole data first with the Get Data button (Drillholes).")
         return self.drill
 
@@ -1306,13 +1366,22 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
         rbf_mode = self.rbf_combo.currentData() or "auto"
         controls = self._interp_controls(order)
+        structures, weight = self._structures(d.bounds())
+        faults = self._model_faults()
+        types = self._contact_model(order)
+        extension = self.ct_extension.value()
 
         def work(progress, cancelled):
             b = d.bounds()
+            if types is not None:
+                return contacts.build_model(contacts.hole_logs(d), order, types, b, topo_fn, ztop, res, smooth,
+                                            progress, cancelled, mesh_smooth, controls, rbf_mode, structures, weight,
+                                            faults, extension)
             diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
             samples = d.sample_geology(max(0.5, diag / 150.0), allowed=set(order))
             return modelling.build_stratigraphic_model(samples, order, b, topo_fn, ztop, res, smooth,
-                                                       progress, cancelled, mesh_smooth, controls, rbf_mode)
+                                                       progress, cancelled, mesh_smooth, controls, rbf_mode,
+                                                       structures, weight, faults)
 
         self._run("Building geological model", work, lambda r: self._show_bodies(
             "model", r[0], r[1], colors=self.lith_colors))
@@ -1328,13 +1397,24 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         mesh_smooth = modelling.MESH_SMOOTHING[ctext(self.mesh_smooth_combo)]
         rbf_mode = self.rbf_combo.currentData() or "auto"
         extra = self._interp_body_extra(lith, d.bounds())
+        structures, weight = self._structures(d.bounds())
+        faults = self._model_faults()
+        order, types = self._order(), None
+        if self.unit_types.get(lith) in contacts.CROSS_CUTTING:      # a vein or an intrusion is built as such
+            types, controls = dict(self.unit_types), self._interp_controls(order)
+            extension = self.ct_extension.value()
 
         def work(progress, cancelled):
             b = d.bounds()
+            if types is not None:
+                return contacts.build_model(contacts.hole_logs(d), order, types, b, topo_fn, ztop, res, smooth,
+                                            progress, cancelled, mesh_smooth, controls, rbf_mode, structures, weight,
+                                            faults, extension, only=lith)
             diag = math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
             items = [(p, name == lith) for p, name in d.sample_geology(max(0.5, diag / 150.0))]
             return modelling.build_indicator_bodies(items, [(lith, lambda t: 1.0 if t else -1.0)], b, topo_fn, ztop,
-                                                    res, smooth, progress, cancelled, mesh_smooth, extra, rbf_mode)
+                                                    res, smooth, progress, cancelled, mesh_smooth, extra, rbf_mode,
+                                                    structures, weight, faults)
 
         self._run("Modelling lithology", work, lambda r: self._show_bodies("lithology", r[0], r[1],
                                                                            colors=self.lith_colors))
@@ -1389,7 +1469,9 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
     @guard
     def on_import_wireframe(self):
         path = self.wf_path.text().strip()
-        if not path or not os.path.isfile(path):
+        if not path:
+            raise UserError("Choose a wireframe file first.")
+        if not os.path.isfile(path):
             raise UserError("The wireframe file does not exist: %r" % path)
         name = self.wf_name.text().strip() or os.path.splitext(os.path.basename(path))[0]
 
@@ -1489,7 +1571,8 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
         chrono = [self.chrono.item(i).text() for i in range(self.chrono.count())]
         cfg = {"version": 1, "widgets": {}, "chronology": chrono,
                "lith_colors": {k: list(v) for k, v in self.lith_colors.items()},
-               "bookmarks": dict(self.bookmarks), "interpretations": list(self.interpretations)}
+               "bookmarks": dict(self.bookmarks), "interpretations": list(self.interpretations),
+               "faults": list(self.faults), "contact_types": dict(self.unit_types)}
         for k, w in self._persist.items():
             if isinstance(w, LayerCombo):
                 cfg["widgets"][k] = w.layer_name()
@@ -1576,6 +1659,8 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
                     isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in v)
                 if is_rgb:
                     self.lith_colors[str(k)] = tuple(v)
+        saved_faults = faultlib.clean_faults(cfg.get("faults", []))
+        saved_types = contacts.clean_types(cfg.get("contact_types", {}))
         saved_interp = interpretation.clean_items(cfg.get("interpretations", []))
         if saved_interp:
             known = {i["id"] for i in self.interpretations}
@@ -1584,17 +1669,24 @@ class ImplicitModellerWindow(DataPanelMixin, AssayPanelMixin, GeostatMixin, Mesh
                     item["id"] = interpretation.next_id(self.interpretations)
                 self.interpretations.append(item)
             self._interp_changed()
+        if saved_types:
+            self._set_unit_types(saved_types)
+        else:
+            self._contacts_refresh()
+        if saved_faults:
+            self.faults = saved_faults
+            self._faults_changed()
         saved_views = viewstate.clean_bookmarks(cfg.get("bookmarks", {}))
         if saved_views:
             self.bookmarks.update(saved_views)
             self._bookmarks_store()
             self._bookmark_items()
         chrono = cfg.get("chronology", [])
-        if isinstance(chrono, list):
+        names = [n for n in chrono if isinstance(n, str) and n.strip()] if isinstance(chrono, list) else []
+        if names:                                   # an empty or damaged list keeps the current chronology
             self.chrono.clear()
-            for name in chrono:
-                if isinstance(name, str):
-                    self.chrono.addItem(name)
+            for name in names:
+                self.chrono.addItem(name)
         text = "Settings loaded (layers are looked up by name)."
         if skipped:
             text += " Could not set: %s." % ", ".join(skipped[:6])

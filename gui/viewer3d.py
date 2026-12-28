@@ -10,6 +10,7 @@ surfaces and sections show correct contacts; translucent surfaces are blended in
 Interactive X / Y / Z clipping planes cut the triangles (and lines) so that the inside of closed bodies can be
 inspected; camera positions can be saved and restored (bookmarks) and the view exported as an image.
 """
+import itertools
 import math
 
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
@@ -26,9 +27,13 @@ CUT_OUTLINE_COLOR = (230, 50, 50)
 MAX_ZBUFFER_PIXELS = 12000000           # image pixels (x4 with smoothing) the Z-buffer is used for
 
 
+_UIDS = itertools.count(1)       # id() of a deleted object can be reused, these numbers cannot
+
+
 class SceneObject:
     def __init__(self, name, group, verts=None, tris=None, segs=None, color=(160, 160, 160),
                  opacity=1.0, pickable=False, seg_width=3.0, lod=None, tri_colors=None, smooth=False):
+        self.uid = next(_UIDS)
         self.name = name
         self.group = group
         self.verts = verts or []
@@ -266,7 +271,7 @@ class Viewer3D(QWidget):
         B.pos = tuple(self.target[i] + self.dist * off[i] for i in range(3))
         f = tuple(-o for o in off)
         B.fwd = f
-        rx, ry, rz = f[1] * 1 - f[2] * 0, f[2] * 0 - f[0] * 1, 0.0   # fwd × (0,0,1)
+        rx, ry = f[1] * 1 - f[2] * 0, f[2] * 0 - f[0] * 1   # fwd × (0,0,1)
         ln = math.sqrt(rx * rx + ry * ry) or 1.0
         B.right = (rx / ln, ry / ln, 0.0)
         r = B.right
